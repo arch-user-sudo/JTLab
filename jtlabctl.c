@@ -1,13 +1,14 @@
 /* jtlabctl — send a command to a running jtlab bar over its control socket.
  *
- * Usage: jtlabctl <command>
- *   menu        toggle the app menu open/closed
- *   screenshot  start the interactive screenshot region selector
- *   next        select next window in preview
- *   previous    select previous window in preview
- *   focus       focus selected preview window
- *   rainbow     cycle accent colours (on|off|toggle)
- *   quit        exit the bar
+ * Usage: jtlabctl <command> [arg]
+ *   menu                 toggle the app menu open/closed
+ *   screenshot           start the interactive screenshot region selector
+ *   next                 select next window in preview
+ *   previous             select previous window in preview
+ *   focus                focus selected preview window
+ *   rainbow [on|off|toggle]  cycle accent colours
+ *   -w, --wallpaper PATH set the wallpaper to PATH
+ *   quit                 exit the bar
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,13 +29,48 @@ int
 main(int argc, char *argv[])
 {
     if (argc < 2) {
-        fprintf(stderr, "usage: %s <command> (menu|screenshot|next|previous|focus|rainbow|quit)\n", argv[0]);
+        fprintf(stderr,
+                "usage: %s <command> [arg]\n"
+                "  menu | screenshot | next | previous | focus | "
+                "rainbow [on|off|toggle] | -w PATH | quit\n", argv[0]);
         return 1;
     }
+
+    const char *cmd = argv[1];
+    const char *arg = argc > 2 ? argv[2] : NULL;
+    if (!strcmp(cmd, "-w") || !strcmp(cmd, "--wallpaper")) {
+        if (!arg || !*arg) {
+            fprintf(stderr, "jtlabctl: %s needs a wallpaper path\n", cmd);
+            return 1;
+        }
+        cmd = "wallpaper";
+    }
+
+    size_t cmd_len = strlen(cmd);
+    size_t arg_len = arg ? strlen(arg) : 0;
+    /* cmd + optional space + arg + newline + NUL, built by hand so long
+     * wallpaper paths are never silently truncated by a format buffer. */
+    size_t len = cmd_len + (arg ? 1 + arg_len : 0) + 2;
+    char *buf = malloc(len);
+    if (!buf) {
+        fprintf(stderr, "jtlabctl: out of memory\n");
+        return 1;
+    }
+    size_t pos = 0;
+    memcpy(buf + pos, cmd, cmd_len);
+    pos += cmd_len;
+    if (arg) {
+        buf[pos++] = ' ';
+        memcpy(buf + pos, arg, arg_len);
+        pos += arg_len;
+    }
+    buf[pos++] = '\n';
+    buf[pos] = '\0';
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         perror("jtlabctl: socket");
+        free(buf);
         return 1;
     }
 
@@ -44,13 +80,12 @@ main(int argc, char *argv[])
         fprintf(stderr, "jtlabctl: cannot connect to %s (is jtlab running?)\n",
                 addr.sun_path);
         close(fd);
+        free(buf);
         return 1;
     }
 
-    char buf[64];
-    snprintf(buf, sizeof(buf), "%s%s%s\n", argv[1],
-             argc > 2 ? " " : "", argc > 2 ? argv[2] : "");
     ssize_t n = write(fd, buf, strlen(buf));
     close(fd);
+    free(buf);
     return n < 0 ? 1 : 0;
 }

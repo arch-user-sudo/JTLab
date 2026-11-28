@@ -4287,7 +4287,7 @@ theme_send_wallpaper_accent(int include_settings)
     theme_send_accent("jtimv");
     /* jtsettings normally triggers the toggle; feeding the accent back to it
      * here would make it call jtlabctl again. */
-    if (include_settings)
+/*    if (include_settings)*/
         theme_send_accent("jtsettings");
     theme_send_accent("jtfiles");
     /* The compositor uses the same line protocol for the SSD close button and
@@ -4321,6 +4321,7 @@ theme_broadcast_rainbow(int on)
     theme_send_line("jtwpi", msg);
     theme_send_line("jtimv", msg);
     theme_send_line("jtfiles", msg);
+    theme_send_line("jtsettings", msg);
     theme_send_line("jtlabwc", msg);
     /* jtgreeter reads /etc/jt/rainbow.conf, which jtsettings owns. */
 }
@@ -18530,6 +18531,16 @@ ctl_read_buf_done(GObject *src, GAsyncResult *res, gpointer data)
                     theme_send_wallpaper_accent(0);
             }
         }
+        else if (!strncmp(ctx->buf, "wallpaper", 9) &&
+                 (ctx->buf[9] == ' ' || ctx->buf[9] == '\0')) {
+            const char *path = ctx->buf + 9;
+            while (*path == ' ' || *path == '\t') path++;
+            /* Ignore a missing/unreadable file instead of blanking the screen;
+             * the same bounds as the wallpaper picker apply here. */
+            if (*path && strlen(path) < sizeof(g_wlp.cur_wallpaper) &&
+                access(path, R_OK) == 0)
+                wlp_set_wallpaper_user(path);
+        }
         else if (g_str_has_prefix(ctx->buf, "quit"))
             g_app.running = 0;
     }
@@ -18545,10 +18556,11 @@ ctl_incoming(GSocketService *service, GSocketConnection *conn,
     GInputStream *in = g_io_stream_get_input_stream(G_IO_STREAM(conn));
     struct ctl_read_ctx *ctx = g_new0(struct ctl_read_ctx, 1);
     ctx->conn = g_object_ref(conn);
-    ctx->buf = g_malloc(64);
+    /* Room for a "wallpaper <path>" command; g_wlp.cur_wallpaper is 512. */
+    ctx->buf = g_malloc(1024);
     ctx->cancel = g_cancellable_new();
     g_ctl_pending = g_list_prepend(g_ctl_pending, ctx);
-    g_input_stream_read_async(in, ctx->buf, 63, G_PRIORITY_DEFAULT,
+    g_input_stream_read_async(in, ctx->buf, 1023, G_PRIORITY_DEFAULT,
                               ctx->cancel, ctl_read_buf_done, ctx);
     return TRUE;
 }
