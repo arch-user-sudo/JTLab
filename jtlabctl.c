@@ -7,6 +7,7 @@
  *   previous             select previous window in preview
  *   focus                focus selected preview window
  *   rainbow [on|off|toggle]  cycle accent colours
+ *   layout [tiling|floating|toggle|get]  set or query window layout
  *   -w, --wallpaper PATH set the wallpaper to PATH
  *   quit                 exit the bar
  */
@@ -32,7 +33,7 @@ main(int argc, char *argv[])
         fprintf(stderr,
                 "usage: %s <command> [arg]\n"
                 "  menu | screenshot | next | previous | focus | "
-                "rainbow [on|off|toggle] | -w PATH | quit\n", argv[0]);
+                "rainbow [on|off|toggle] | layout [tiling|floating|toggle|get] | -w PATH | quit\n", argv[0]);
         return 1;
     }
 

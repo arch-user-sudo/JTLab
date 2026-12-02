@@ -205,10 +205,21 @@
 /* Workspace (tags) indicator icon, left of the tray cluster */
 #define WS_ICON_SIZE    16
 
-/* On-screen keyboard toggle, immediately right of the workspace icon. It sits
- * inside the status pill with the workspace icon, so right_cluster_limit()
- * reserves both when clamping the taskbar. OSK_ICON_GAP is the workspace
- * icon's right padding; OSK_RIGHT_GAP is the keyboard icon's right padding. */
+/* Tiling/floating layout toggle, between the workspace and on-screen keyboard
+ * icons. */
+#define TILING_ICON_SIZE 16
+#define TILING_ICON_GAP  11
+
+/* Show desktop: narrow button at the far left screen edge (Windows 10 style).
+ * Clicking it runs ToggleShowDesktop through jtlabwcctl/jtlabwc control. */
+#define SHOW_DESKTOP_W   8
+#define SHOW_DESKTOP_GAP 6
+
+/* On-screen keyboard toggle, immediately right of the tiling icon. It sits
+ * inside the status pill with the workspace/tiling icons, so
+ * right_cluster_limit() reserves them when clamping the taskbar. OSK_ICON_GAP
+ * is the tiling icon's right padding; OSK_RIGHT_GAP is the keyboard icon's
+ * right padding. */
 #define OSK_ICON_SIZE   18
 #define OSK_ICON_GAP    11
 #define OSK_RIGHT_GAP   10

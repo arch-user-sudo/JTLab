@@ -159,8 +159,10 @@ struct pointer_state {
     int hover_audio;
     int hover_tray;
     int hover_ws;
+    int hover_tiling;
     int hover_wx;
     int hover_osk;
+    int hover_show_desktop;
 };
 
 static struct pointer_state g_pointer = { .hover_tray = -1 };
@@ -948,11 +950,13 @@ wx_width(void)
 
 enum { NET_NONE, NET_WIFI, NET_ETHERNET };
 
+static double show_desktop_x(void);
+
 static double
 net_icon_x(void)
 {
     double bell_sz = NOTIF_ICON_SIZE;
-    double bell_left = g_bar.width - TRAY_EDGE_PAD - bell_sz;
+    double bell_left = show_desktop_x() - TRAY_GAP - bell_sz;
     double clock_left = bell_left - TRAY_GAP - time_text_width();
     return clock_left - TRAY_GAP - NOTIF_ICON_SIZE;
 }
@@ -2995,11 +2999,10 @@ right_cluster_limit(void)
     if (g_sni.n_tray > 0) left = tray_icon_x(0);
     else if (g_box.audio_present) left = audio_icon_x();
     else left = net_icon_x();
-    /* The workspace and on-screen-keyboard toggles share the left end of the
-     * pill. Reserve both, plus the padding around each, so the taskbar clamp
-     * in center_taskbar_items() never runs underneath either icon. */
-    return left - OSK_RIGHT_GAP - WS_ICON_SIZE - OSK_ICON_GAP -
-           OSK_ICON_SIZE - 4;
+    /* The workspace, tiling, and on-screen-keyboard toggles share the left end
+     * of the pill. Reserve them so the taskbar clamp never runs underneath. */
+    return left - OSK_RIGHT_GAP - WS_ICON_SIZE - TILING_ICON_GAP -
+           TILING_ICON_SIZE - OSK_ICON_GAP - OSK_ICON_SIZE - 4;
 }
 
 static double
@@ -3009,9 +3012,22 @@ workspace_icon_x(void)
 }
 
 static double
+tiling_icon_x(void)
+{
+    return workspace_icon_x() + WS_ICON_SIZE + TILING_ICON_GAP;
+}
+
+static double
 osk_icon_x(void)
 {
-    return workspace_icon_x() + WS_ICON_SIZE + OSK_ICON_GAP;
+    return tiling_icon_x() + TILING_ICON_SIZE + OSK_ICON_GAP;
+}
+
+static int
+tiling_icon_hit_test(double px, double py)
+{
+    return bar_icon_hit_test(px, py, tiling_icon_x(), TILING_ICON_SIZE,
+                             TILING_ICON_SIZE);
 }
 
 static int
@@ -3024,9 +3040,21 @@ osk_icon_hit_test(double px, double py)
 /* Centre of the notification bell. The volume and notification panels anchor
  * here so they line up with the calendar, which anchors on the clock. */
 static double
+show_desktop_x(void)
+{
+    return g_bar.width - SHOW_DESKTOP_W;
+}
+
+static int
+show_desktop_hit_test(double px, double py)
+{
+    return in_rect(px, py, show_desktop_x(), 0, SHOW_DESKTOP_W, BAR_HEIGHT);
+}
+
+static double
 bell_center_x(void)
 {
-    return g_bar.width - TRAY_EDGE_PAD - NOTIF_ICON_SIZE / 2.0;
+    return show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE / 2.0;
 }
 
 /* Left edge of the weather item. It sits outside the status pill, so the pill
@@ -5978,6 +6006,10 @@ static struct {
     int ws_proxies_n;
 } g_ws = { 0 };
 
+static struct {
+    int tiling; /* 0=floating, 1=tiling for active workspace */
+} g_layout = { 0 };
+
 static void
 workspaces_placeholder_init(void)
 {
@@ -6911,7 +6943,7 @@ calpop_open(void)
 
     double pw = popup_panel_width();
     double ph = calpop_height();
-    double bell_left = g_bar.width - TRAY_EDGE_PAD - NOTIF_ICON_SIZE;
+    double bell_left = show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE;
     double clock_cx = bell_left - TRAY_GAP - time_text_width() / 2.0;
     g_calpop.x = popup_place_x(clock_cx, pw, PPADDING);
     g_calpop.y = 0;
@@ -12570,6 +12602,47 @@ osk_toggle(void)
 }
 
 static void
+draw_tiling_icon(cairo_t *cr, double x, double y, double sz, int tiling)
+{
+    double ix = x + 2.0;
+    double iy = y + 2.5;
+    double iw = sz - 4.0;
+    double ih = sz - 5.0;
+    double gap = 2.0;
+
+    cairo_set_line_width(cr, 1.2);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    cairo_set_source_rgba(cr, COLOR(tiling ? g_theme.accent : FG_HEX),
+                          tiling ? 1.0 : 0.85);
+
+    if (tiling) {
+        double left_w = iw * 0.52 - gap / 2.0;
+        double right_x = ix + left_w + gap;
+        double right_w = iw - left_w - gap;
+        double top_h = (ih - gap) / 2.0;
+        double bot_y = iy + top_h + gap;
+        cairo_new_path(cr);
+        rounded_rect(cr, ix, iy, left_w, ih, 1.5);
+        cairo_stroke(cr);
+        cairo_new_path(cr);
+        rounded_rect(cr, right_x, iy, right_w, top_h, 1.5);
+        cairo_stroke(cr);
+        cairo_new_path(cr);
+        rounded_rect(cr, right_x, bot_y, right_w, ih - top_h - gap, 1.5);
+        cairo_stroke(cr);
+    } else {
+        double back = 2.0;
+        cairo_new_path(cr);
+        rounded_rect(cr, ix + back, iy, iw - back, ih - back, 1.5);
+        cairo_stroke(cr);
+        cairo_new_path(cr);
+        rounded_rect(cr, ix, iy + back, iw - back, ih - back, 1.5);
+        cairo_stroke(cr);
+    }
+}
+
+static void
 draw_osk_icon(cairo_t *cr, double x, double y, double sz, int active)
 {
     double ix = x + 1.5;
@@ -13567,7 +13640,7 @@ bar_draw(struct bar *b)
 
     {
         double bell_sz = NOTIF_ICON_SIZE;
-        double bell_x = b->width - TRAY_EDGE_PAD - bell_sz;
+        double bell_x = show_desktop_x() - TRAY_GAP - bell_sz;
         double left = workspace_icon_x();
         double pill_x = left - PILL_PAD_X;
         double pill_w = (bell_x + bell_sz - left) + 2 * PILL_PAD_X;
@@ -13696,6 +13769,18 @@ bar_draw(struct bar *b)
     }
 
     {
+        double lsz = TILING_ICON_SIZE;
+        double lx = tiling_icon_x();
+        double ly = bar_y + (bar_h - lsz) / 2.0;
+        double lcx = lx + lsz / 2.0;
+        double lcy = ly + lsz / 2.0;
+
+        if (g_pointer.hover_tiling)
+            draw_hover_circle(cr, lcx, lcy, lsz, 6);
+        draw_tiling_icon(cr, lx, ly, lsz, g_layout.tiling);
+    }
+
+    {
         double osz = OSK_ICON_SIZE;
         double ox = osk_icon_x();
         double oy = bar_y + (bar_h - osz) / 2.0;
@@ -13705,6 +13790,21 @@ bar_draw(struct bar *b)
         if (g_pointer.hover_osk)
             draw_hover_circle(cr, ocx, ocy, osz, 6);
         draw_osk_icon(cr, ox, oy, osz, g_osk.open);
+    }
+
+    {
+        /* Show desktop: narrow button flush against the right screen edge. */
+        double sx = show_desktop_x();
+        if (g_pointer.hover_show_desktop) {
+            cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
+            cairo_rectangle(cr, sx, bar_y, SHOW_DESKTOP_W, bar_h);
+            cairo_fill(cr);
+        }
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), g_pointer.hover_show_desktop ? 0.55 : 0.25);
+        cairo_set_line_width(cr, 1.0);
+        cairo_move_to(cr, sx + 0.5, bar_y + 4);
+        cairo_line_to(cr, sx + 0.5, bar_y + bar_h - 4);
+        cairo_stroke(cr);
     }
 
     {
@@ -13809,7 +13909,7 @@ bar_draw(struct bar *b)
 
     {
         double bell_sz = NOTIF_ICON_SIZE;
-        double bell_x = b->width - TRAY_EDGE_PAD - bell_sz;
+        double bell_x = show_desktop_x() - TRAY_GAP - bell_sz;
         double bell_y = bar_y + (bar_h - bell_sz) / 2.0;
         double cx = bell_x + bell_sz / 2.0;
 
@@ -15452,14 +15552,14 @@ pill_hit_test(double px, double py)
 static int
 bell_hit_test(double px, double py)
 {
-    return bar_icon_hit_test(px, py, g_bar.width - TRAY_EDGE_PAD - NOTIF_ICON_SIZE,
+    return bar_icon_hit_test(px, py, show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE,
                              NOTIF_ICON_SIZE, NOTIF_ICON_SIZE);
 }
 
 static int
 clock_hit_test(double px, double py)
 {
-    double bell_left = g_bar.width - TRAY_EDGE_PAD - NOTIF_ICON_SIZE;
+    double bell_left = show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE;
     double clock_x = bell_left - TRAY_GAP - time_text_width();
     return bar_icon_hit_test(px, py, clock_x, time_text_width(), NOTIF_ICON_SIZE);
 }
@@ -15940,8 +16040,10 @@ bar_hover_refresh(int on_bar, int on_fly)
         { &g_pointer.hover_audio, 0, audio_hit_test },
         { &g_pointer.hover_tray, -1, tray_hit_test },
         { &g_pointer.hover_ws, 0, workspace_icon_hit_test },
+        { &g_pointer.hover_tiling, 0, tiling_icon_hit_test },
         { &g_pointer.hover_wx, 0, wx_hit_test },
         { &g_pointer.hover_osk, 0, osk_icon_hit_test },
+        { &g_pointer.hover_show_desktop, 0, show_desktop_hit_test },
     };
     static const struct bar_hover_ent fly_tbl[] = {
         { &g_wspop.hover_row, -1, wspop_hit_test },
@@ -16540,8 +16642,22 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
+        tiling_icon_hit_test(g_pointer.x, g_pointer.y)) {
+        theme_send_line("jtlabwc", "tiling toggle\n");
+        render_request();
+        return;
+    }
+
+    if (button == BTN_LEFT && on_bar_surface() &&
         osk_icon_hit_test(g_pointer.x, g_pointer.y)) {
         osk_toggle();
+        render_request();
+        return;
+    }
+
+    if (button == BTN_LEFT && on_bar_surface() &&
+        show_desktop_hit_test(g_pointer.x, g_pointer.y)) {
+        theme_send_line("jtlabwc", "show-desktop\n");
         render_request();
         return;
     }
@@ -18507,6 +18623,25 @@ ctl_read_buf_done(GObject *src, GAsyncResult *res, gpointer data)
             gpopup_select_prev();
         else if (g_str_has_prefix(ctx->buf, "focus"))
             gpopup_activate_selected();
+        else if (g_str_has_prefix(ctx->buf, "layout")) {
+            const char *arg = ctx->buf + 6;
+            while (*arg == ' ' || *arg == '\t' || *arg == '\r' || *arg == '\n')
+                arg++;
+            if (!strcmp(arg, "tiling")) {
+                if (!g_layout.tiling) {
+                    g_layout.tiling = 1;
+                    render_request();
+                }
+            } else if (!strcmp(arg, "floating")) {
+                if (g_layout.tiling) {
+                    g_layout.tiling = 0;
+                    render_request();
+                }
+            } else if (!strcmp(arg, "toggle")) {
+                g_layout.tiling = !g_layout.tiling;
+                render_request();
+            }
+        }
         else if (g_str_has_prefix(ctx->buf, "rainbow")) {
             const char *arg = ctx->buf + 7;
             while (*arg == ' ' || *arg == '\t' || *arg == '\r' || *arg == '\n')
@@ -18663,6 +18798,7 @@ main(int argc, char *argv[])
     blue_load();
     poll_init();
     ctl_init();
+    theme_send_line("jtlabwc", "tiling get\n");
     main_loop();
     teardown();
     return 0;
