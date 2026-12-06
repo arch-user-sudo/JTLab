@@ -10,7 +10,7 @@
 #define COLOR(hex) HEX_R(hex), HEX_G(hex), HEX_B(hex)
 
 /* Bar configuration */
-#define BAR_HEIGHT      30
+#define BAR_HEIGHT      32
 
 /* Font */
 #define FONT_FAMILY     "Liberation"
@@ -21,7 +21,7 @@
 
 /* Colors: RRGGBB hex + separate alpha (0.0 - 1.0) */
 #define BG_HEX          0x030303
-#define BG_A            0.96
+#define BG_A            1.00
 
 #define FG_HEX          0xFFFFFF
 #define FG_A            1.0
@@ -49,14 +49,14 @@
  * No top padding yet: the bar only ever spawns at the bottom, so a panel can
  * never reach the screen's top edge. When the bar can spawn up there, the
  * panels' y and the strip height in bar_y_offset() are where that goes. */
-#define PPADDING 8
+#define PPADDING 0
 /* Launcher's inset from the left screen edge. Follows PPADDING so the launcher
  * and the flyout panels share one padding value. */
 #define MENU_MARGIN_L   PPADDING
 
 /* Corner radius of every panel: the nine flyouts, the launcher and the context
  * menu. Was split across two constants before. */
-#define PRADIUS     8
+#define PRADIUS     0
 
 /* Menu scrolling: how many rows fit is derived from the popup height at
  * runtime, so the list just shows whatever fits and scrolls to the bottom. */
@@ -97,7 +97,7 @@
  * reproduces the old per-site literals exactly. Was split across
  * MENU_BORDER_HEX / _A / _W. */
 #define PBCOLOR  0x404040
-#define PBWIDTH  1
+#define PBWIDTH  0
 #define PBALPHA  1.0
 
 /* System column (third column right of the app list): mini music player
