@@ -140,7 +140,7 @@
  * already running, JTLab sends the new accent to its control socket so the
  * color changes live instead of restarting the window. */
 /* Running app taskbar */
-#define TASKBAR_ICON    18
+#define TASKBAR_ICON    20
 #define TASKBAR_GAP     (PINNED_SPACING * 2)
 
 /* Window-count badge */
@@ -344,7 +344,7 @@
 #define NOTIF_CLEAR_PAD_X   10
 #define NOTIF_CLEAR_H       22
 #define NOTIF_MAX           128
-#define NOTIF_FONT_SIZE     13.0
+#define NOTIF_FONT_SIZE     12.0
 #define NOTIF_BOX_HEX       0xFFFFFF
 #define NOTIF_BOX_A         0.07
 #define NOTIF_BOX_GAP       4
