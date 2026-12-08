@@ -8,6 +8,7 @@
  *   focus                focus selected preview window
  *   rainbow [on|off|toggle]  cycle accent colours
  *   layout [tiling|floating|toggle|get]  set or query window layout
+ *   fonts                re-read /etc/jt/fonts.conf
  *   -w, --wallpaper PATH set the wallpaper to PATH
  *   quit                 exit the bar
  */
@@ -32,7 +33,7 @@ main(int argc, char *argv[])
     if (argc < 2) {
         fprintf(stderr,
                 "usage: %s <command> [arg]\n"
-                "  menu | screenshot | next | previous | focus | "
+                "  menu | screenshot | next | previous | focus | fonts | "
                 "rainbow [on|off|toggle] | layout [tiling|floating|toggle|get] | -w PATH | quit\n", argv[0]);
         return 1;
     }

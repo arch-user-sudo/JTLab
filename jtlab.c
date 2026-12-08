@@ -574,10 +574,18 @@ time_now(char *buf, size_t n)
     if (p) { g_object_unref(p); (p) = NULL; } \
 } while (0)
 
+/* Shared interface font, read from /etc/jt/fonts.conf. The FONT_FAMILY value
+ * in config.h is only the fallback when the file is missing or empty. */
+static char g_font_family[128] = FONT_FAMILY;
+
+/* Bumped whenever the family changes so every Pango description and measured
+ * width that bakes in the family is rebuilt on the next use. */
+static unsigned g_font_gen;
+
 static PangoFontDescription *
 font_desc_new(double pt)
 {
-    PangoFontDescription *fd = pango_font_description_from_string(FONT_FAMILY);
+    PangoFontDescription *fd = pango_font_description_from_string(g_font_family);
     pango_font_description_set_absolute_size(fd, pt * PANGO_SCALE);
     return fd;
 }
@@ -686,9 +694,15 @@ time_text_width(void)
     static char prev[24] = "";
     static double prev_w;
     static cairo_t *bound_cr;
+    static unsigned gen;
     char buf[24];
     if (!g_bar.cr) return 0;
     time_now(buf, sizeof(buf));
+    if (gen != g_font_gen) {
+        gen = g_font_gen;
+        bound_cr = NULL;
+        prev[0] = '\0';
+    }
     if (bound_cr != g_bar.cr || strcmp(prev, buf) != 0) {
         prev_w = text_width_px(buf);
         snprintf(prev, sizeof(prev), "%s", buf);
@@ -788,6 +802,48 @@ profile_config_load(void)
         (g_profile.lat < -90.0 || g_profile.lat > 90.0 ||
          g_profile.lon < -180.0 || g_profile.lon > 180.0))
         g_profile.has_coords = 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * Shared interface font
+ *
+ * jtsettings writes /etc/jt/fonts.conf (mode 0666) and asks the bar to reload
+ * over the control socket. Accept "font=" or "font_family=", or a bare family
+ * name, matching the parser jtsettings uses.
+ * ------------------------------------------------------------------------- */
+
+#define FONTS_SYSTEM_CONF "/etc/jt/fonts.conf"
+
+static void
+fonts_config_load(void)
+{
+    FILE *f = fopen(FONTS_SYSTEM_CONF, "r");
+    if (!f)
+        return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *s = profile_trim(line);
+        if (!*s || *s == '#')
+            continue;
+
+        char *eq = strchr(s, '=');
+        const char *key = "";
+        char *value = s;
+        if (eq) {
+            *eq = '\0';
+            key = profile_trim(s);
+            value = profile_trim(eq + 1);
+        }
+        if (!*value)
+            continue;
+        if (!*key || !g_ascii_strcasecmp(key, "font") ||
+            !g_ascii_strcasecmp(key, "font_family")) {
+            snprintf(g_font_family, sizeof(g_font_family), "%s", value);
+            break;
+        }
+    }
+    fclose(f);
 }
 
 /* ---------------------------------------------------------------------------
@@ -904,9 +960,15 @@ wx_text_width(void)
     static char prev[16] = "";
     static double prev_w;
     static cairo_t *bound_cr;
+    static unsigned gen;
     char buf[16];
     if (!g_bar.cr) return 0;
     wx_bar_text(buf, sizeof(buf));
+    if (gen != g_font_gen) {
+        gen = g_font_gen;
+        bound_cr = NULL;
+        prev[0] = '\0';
+    }
     if (bound_cr != g_bar.cr || strcmp(prev, buf) != 0) {
         prev_w = text_width_px(buf);
         snprintf(prev, sizeof(prev), "%s", buf);
@@ -924,8 +986,14 @@ wx_cond_width(void)
     static char prev[32] = "";
     static double prev_w;
     static cairo_t *bound_cr;
+    static unsigned gen;
     const char *s = wx_cond_label(g_wx.cond);
     if (!g_bar.cr) return 0;
+    if (gen != g_font_gen) {
+        gen = g_font_gen;
+        bound_cr = NULL;
+        prev[0] = '\0';
+    }
     if (bound_cr != g_bar.cr || strcmp(prev, s) != 0) {
         prev_w = text_width_px(s);
         snprintf(prev, sizeof(prev), "%s", s);
@@ -6889,6 +6957,13 @@ static PangoFontDescription *
 cal_day_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(SYS_FONT_SIZE);
     }
@@ -6899,6 +6974,13 @@ static PangoFontDescription *
 cal_small_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(SYS_FONT_SMALL);
     }
@@ -7026,6 +7108,13 @@ static PangoFontDescription *
 wx_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(WX_FONT_SIZE);
     }
@@ -7036,6 +7125,13 @@ static PangoFontDescription *
 wx_head_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(WX_FONT_HEAD);
     }
@@ -7046,6 +7142,13 @@ static PangoFontDescription *
 wx_small_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(WX_FONT_SMALL);
     }
@@ -7283,6 +7386,13 @@ static PangoFontDescription *
 clock_font(void)
 {
     static PangoFontDescription *fd = NULL;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        if (fd)
+            pango_font_description_free(fd);
+        fd = NULL;
+        gen = g_font_gen;
+    }
     if (!fd) {
         fd = font_desc_new(FONT_SIZE);
     }
@@ -7293,6 +7403,11 @@ static double
 notif_time_text_w(void)
 {
     static double w = -1;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        gen = g_font_gen;
+        w = -1;
+    }
     if (w < 0) {
         cairo_surface_t *surf =
             cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
@@ -7317,6 +7432,11 @@ static double
 notif_clear_text_w(void)
 {
     static double w = -1;
+    static unsigned gen;
+    if (gen != g_font_gen) {
+        gen = g_font_gen;
+        w = -1;
+    }
     if (w < 0) {
         cairo_surface_t *surf =
             cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
@@ -7610,10 +7730,14 @@ notifpop_hover_refresh(int on_bar)
 static PangoFontDescription *
 notif_font(void)
 {
-    if (!g_notif_fd) {
-        g_notif_fd = pango_font_description_from_string(FONT_FAMILY);
+    static unsigned gen;
+    if (!g_notif_fd || gen != g_font_gen) {
+        if (g_notif_fd)
+            pango_font_description_free(g_notif_fd);
+        g_notif_fd = pango_font_description_from_string(g_font_family);
         pango_font_description_set_size(g_notif_fd,
                                         (int)(NOTIF_FONT_SIZE * PANGO_SCALE));
+        gen = g_font_gen;
     }
     return g_notif_fd;
 }
@@ -12440,7 +12564,19 @@ static PangoFontDescription *
 osk_label_font(int big)
 {
     static PangoFontDescription *normal, *large;
+    static unsigned gen;
     PangoFontDescription **fd = big ? &large : &normal;
+    if (gen != g_font_gen) {
+        if (normal) {
+            pango_font_description_free(normal);
+            normal = NULL;
+        }
+        if (large) {
+            pango_font_description_free(large);
+            large = NULL;
+        }
+        gen = g_font_gen;
+    }
     if (!*fd) {
         *fd = font_desc_new(big ? FONT_SIZE * 2.0 : FONT_SIZE);
     }
@@ -18575,6 +18711,24 @@ profile_config_reload(void)
         render_request();
 }
 
+/* Re-read the shared interface font after jtsettings writes it. Every Pango
+ * description and measured width bakes in the family, so bump the cache
+ * generation and drop the shared context/layout before repainting. */
+static void
+fonts_reload(void)
+{
+    char old[sizeof(g_font_family)];
+    snprintf(old, sizeof(old), "%s", g_font_family);
+
+    fonts_config_load();
+    if (strcmp(old, g_font_family) == 0)
+        return;
+
+    g_font_gen++;
+    pango_cache_shutdown();
+    render_request();
+}
+
 /* Each pending control-socket read owns its connection ref, buffer and a
  * cancellable in one heap context. Tracking them lets ctl_teardown() cancel
  * and drain outstanding reads instead of leaving GIO callbacks to fire after
@@ -18617,6 +18771,8 @@ ctl_read_buf_done(GObject *src, GAsyncResult *res, gpointer data)
             shot_begin();
         else if (g_str_has_prefix(ctx->buf, "reload"))
             profile_config_reload();
+        else if (g_str_has_prefix(ctx->buf, "fonts"))
+            fonts_reload();
         else if (g_str_has_prefix(ctx->buf, "next"))
             gpopup_select_next();
         else if (g_str_has_prefix(ctx->buf, "previous"))
@@ -18782,6 +18938,7 @@ main(int argc, char *argv[])
     init_signals();
     state_init();
     profile_config_load();
+    fonts_config_load();
     avatar_load();
     services_init();
 
