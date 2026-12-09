@@ -13,7 +13,7 @@
 #define BAR_HEIGHT      32
 
 /* Font */
-#define FONT_FAMILY     "Liberation"
+#define FONT_FAMILY     "Monospace"
 #define FONT_SIZE       14.0
 
 /* Icon theme ("" = auto-detect from GTK settings) */
