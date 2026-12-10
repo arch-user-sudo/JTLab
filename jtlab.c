@@ -5802,6 +5802,7 @@ volpop_panel_width(void)
     /* Measure device names from both tabs so width doesn't jump on tab switch. */
     double needed = pw;
     if (g_bar.cr) {
+        const double side_pad = MENU_PADDING * 4.0;
         for (int i = 0; i < PW_MAX_DEVICES; i++) {
             struct audio_snap_item *it = &g_box.vol_snap.items[i];
             if (!it->desc[0] && !it->is_sink && !it->is_default && it->dev_idx == 0)
@@ -5811,8 +5812,8 @@ volpop_panel_width(void)
                 break;
             const char *name = it->desc[0] ? it->desc : "device";
             double tw = text_width_px(name);
-            /* left: MENU_PADDING + dot area (17px) ; right: MENU_PADDING */
-            double row_w = MENU_PADDING + 17.0 + tw + MENU_PADDING;
+            /* left: side padding + dot area (17px) ; right: side padding */
+            double row_w = side_pad + 17.0 + tw + side_pad;
             if (row_w > needed) needed = row_w;
         }
     }
