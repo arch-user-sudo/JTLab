@@ -5784,10 +5784,48 @@ volpop_height(void)
     return (int)g_volpop.h;
 }
 
+static double
+volpop_panel_width(void)
+{
+    double pw = popup_panel_width(); /* baseline/min width */
+    double max_pw = pw;
+
+    /* Cap audio panel to 25% of screen width (fallback to baseline cap). */
+    if (g_bar.width > 0) {
+        double cap = g_bar.width * 0.25;
+        if (cap < 180.0) cap = 180.0; /* keep controls usable on tiny screens */
+        if (max_pw < cap) max_pw = cap;
+    } else {
+        max_pw = pw * 2.0;
+    }
+
+    /* Measure device names from both tabs so width doesn't jump on tab switch. */
+    double needed = pw;
+    if (g_bar.cr) {
+        for (int i = 0; i < PW_MAX_DEVICES; i++) {
+            struct audio_snap_item *it = &g_box.vol_snap.items[i];
+            if (!it->desc[0] && !it->is_sink && !it->is_default && it->dev_idx == 0)
+                continue;
+            /* Skip obviously unused slots when snapshot is empty. */
+            if (g_box.vol_snap.n_sinks + g_box.vol_snap.n_sources == 0)
+                break;
+            const char *name = it->desc[0] ? it->desc : "device";
+            double tw = text_width_px(name);
+            /* left: MENU_PADDING + dot area (17px) ; right: MENU_PADDING */
+            double row_w = MENU_PADDING + 17.0 + tw + MENU_PADDING;
+            if (row_w > needed) needed = row_w;
+        }
+    }
+
+    if (needed < pw) needed = pw;
+    if (needed > max_pw) needed = max_pw;
+    return needed;
+}
+
 static void
 volpop_recalc_layout(void)
 {
-    double pw = popup_panel_width();
+    double pw = volpop_panel_width();
     /* Anchor on the bell's centre and let popup_place_x() clamp to PPADDING,
      * same as every other panel. Handing it a pre-divided right edge used to
      * subtract pw/2 twice, which pinned the panel TRAY_EDGE_PAD from the
@@ -13116,6 +13154,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
     if (g_volpop.open) {
         if (g_box.audio_present)
             audio_snapshot(&g_box.vol_snap);
+        volpop_recalc_layout();
 
         double px = g_volpop.x;
         double py = g_volpop.y;
