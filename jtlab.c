@@ -139,6 +139,9 @@ static struct {
     int *pinned;
     int n_pinned;
     int pinned_cap;
+    int *mid_pinned;
+    int n_mid_pinned;
+    int mid_pinned_cap;
     int apps_fd;
     char art_url[512];
 } g_app = { .running = 1 };
@@ -150,6 +153,7 @@ struct pointer_state {
     struct wl_surface *enter_surface;
     int hover_menu_idx;
     int hover_ctx_idx;
+    int hover_mid_pinned_idx;
     int hover_pinned_idx;
     int hover_taskbar_idx;
     int hover_pill;
@@ -311,6 +315,10 @@ struct bar {
     double menu_anim_px;
     double menu_scroll_target_px;
     AnimSrc *menu_anim_src;
+    int mid_scroll;
+    double mid_anim_px;
+    double mid_scroll_target_px;
+    AnimSrc *mid_anim_src;
     int prev_height;
 
     struct wl_surface *menu_surface;
@@ -2178,11 +2186,13 @@ icon_theme_search(const char *theme_dir, const struct icon_theme_dir *dirs,
 
             for (int v = 0; v < 2; v++) {
                 if (!ctx_alt[v][0]) break;
+                /* Prefer SVG: it renders crisply at any size (panel pins are 44px). */
                 for (int e = 0; e < 2; e++) {
+                    int try_svg = (e == 0);
                     snprintf(path, sizeof(path), "%.400s/%.40s/%.40s/%.200s.%s",
                              theme_dir, ctx_alt[v][0], ctx_alt[v][1], base,
-                             e ? "svg" : "png");
-                    if (e) {
+                             try_svg ? "svg" : "png");
+                    if (try_svg) {
                         cairo_surface_t *sf = icon_load_svg(path, target);
                         if (sf) return sf;
                     } else {
@@ -2312,7 +2322,9 @@ icon_load(const char *icon_name)
                  "/usr/local/share/flatpak/exports/share");
 
     {
-        cairo_surface_t *sf = icon_theme_lookup(base, 20, roots, n_roots);
+        /* Use a size large enough for both bar icons (~20px) and menu-panel
+         * pinned tiles (~44px) to avoid upscaling tiny rasters. */
+        cairo_surface_t *sf = icon_theme_lookup(base, 48, roots, n_roots);
         if (sf) return sf;
     }
 
@@ -4217,6 +4229,122 @@ pinned_toggle(int app_idx)
     render_request();
 }
 
+static int
+mid_pinned_is(int app_idx)
+{
+    for (int i = 0; i < g_app.n_mid_pinned; i++)
+        if (g_app.mid_pinned[i] == app_idx) return 1;
+    return 0;
+}
+
+static void
+mkdir_p_parents(const char *path)
+{
+    char tmp[512];
+    size_t len;
+
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    len = strlen(tmp);
+    if (len == 0) return;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            char c = *p;
+            *p = '\0';
+            mkdir(tmp, 0755);
+            *p = c;
+        }
+    }
+}
+
+static char *
+mid_pinned_config_path(void)
+{
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+    static char path[512];
+    snprintf(path, sizeof(path), "%s/.cache/jt/JTLab/pinned/panel.txt", home);
+    return path;
+}
+
+static void
+mid_pinned_save(void)
+{
+    const char *path = mid_pinned_config_path();
+    mkdir_p_parents(path);
+
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    for (int i = 0; i < g_app.n_mid_pinned; i++) {
+        const char *id = g_app.apps[g_app.mid_pinned[i]].desktop_id;
+        fprintf(f, "%s\n", id ? id : g_app.apps[g_app.mid_pinned[i]].exec);
+    }
+    fclose(f);
+}
+
+static void
+mid_pinned_load(void)
+{
+    const char *home = getenv("HOME");
+    if (!home) home = "/tmp";
+
+    char old_path[512];
+    snprintf(old_path, sizeof(old_path), "%s/.config/jtlab/midpinned", home);
+
+    FILE *f = fopen(mid_pinned_config_path(), "r");
+    if (!f) f = fopen(old_path, "r");
+    if (!f) return;
+
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        desktop_file_trim(line);
+        if (!line[0]) continue;
+        int found = -1;
+        for (int i = 0; i < g_app.n_apps; i++) {
+            const char *id = g_app.apps[i].desktop_id;
+            if ((id && strcmp(id, line) == 0) ||
+                strcmp(g_app.apps[i].exec, line) == 0) {
+                found = i;
+                break;
+            }
+        }
+        if (found < 0) continue;
+        if (g_app.n_mid_pinned >= g_app.mid_pinned_cap) {
+            int new_cap = g_app.mid_pinned_cap ? g_app.mid_pinned_cap * 2 : 16;
+            int *np = realloc(g_app.mid_pinned, (size_t)new_cap * sizeof(int));
+            if (!np) break;
+            g_app.mid_pinned = np;
+            g_app.mid_pinned_cap = new_cap;
+        }
+        g_app.mid_pinned[g_app.n_mid_pinned++] = found;
+    }
+    fclose(f);
+}
+
+static void
+mid_pinned_toggle(int app_idx)
+{
+    for (int i = 0; i < g_app.n_mid_pinned; i++) {
+        if (g_app.mid_pinned[i] == app_idx) {
+            memmove(&g_app.mid_pinned[i], &g_app.mid_pinned[i + 1],
+                    (size_t)(g_app.n_mid_pinned - i - 1) * sizeof(int));
+            g_app.n_mid_pinned--;
+            mid_pinned_save();
+            render_request();
+            return;
+        }
+    }
+    if (g_app.n_mid_pinned >= g_app.mid_pinned_cap) {
+        int new_cap = g_app.mid_pinned_cap ? g_app.mid_pinned_cap * 2 : 16;
+        int *np = realloc(g_app.mid_pinned, (size_t)new_cap * sizeof(int));
+        if (!np) return;
+        g_app.mid_pinned = np;
+        g_app.mid_pinned_cap = new_cap;
+    }
+    g_app.mid_pinned[g_app.n_mid_pinned++] = app_idx;
+    mid_pinned_save();
+    render_request();
+}
+
 static void
 pinned_free(void)
 {
@@ -4614,6 +4742,71 @@ menu_scroll_set_row(int row)
     render_request();
 }
 
+static void mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols);
+
+static int
+mid_pinned_max_scroll(void)
+{
+    double mh_body = g_bar.menu_height - PPADDING;
+    if (mh_body <= 0) return 0;
+    double pad, cell, gap;
+    int cols;
+    mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+    int rows = (g_app.n_mid_pinned + cols - 1) / cols;
+    double content_h = rows * cell + (rows > 0 ? (rows - 1) * gap : 0);
+    double view_h = mh_body - 2 * pad;
+    if (view_h < 1) view_h = 1;
+    int maxs = (int)ceil((content_h - view_h) / (cell + gap));
+    if (maxs < 0) maxs = 0;
+    return maxs;
+}
+
+static void
+mid_pinned_clamp_scroll(void)
+{
+    int maxs = mid_pinned_max_scroll();
+    g_bar.mid_scroll = clampd(g_bar.mid_scroll, 0, maxs);
+}
+
+static struct scroll_anim mid_pinned_anim = {
+    .current = &g_bar.mid_anim_px,
+    .target  = &g_bar.mid_scroll_target_px,
+    .src     = &g_bar.mid_anim_src,
+    .wants_render = menu_anim_wants_render,
+};
+
+static void
+mid_pinned_scroll_anim_start(void)
+{
+    scroll_anim_start(&mid_pinned_anim);
+}
+
+static void
+mid_pinned_scroll_anim_cancel(void)
+{
+    scroll_anim_cancel(&mid_pinned_anim);
+}
+
+static void
+mid_pinned_scroll_sync_target(void)
+{
+    double pad, cell, gap;
+    int cols;
+    mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+    g_bar.mid_scroll_target_px = g_bar.mid_scroll * (cell + gap);
+}
+
+static void
+mid_pinned_scroll_set_row(int row)
+{
+    int old = g_bar.mid_scroll;
+    g_bar.mid_scroll = clampd(row, 0, mid_pinned_max_scroll());
+    if (g_bar.mid_scroll == old) return;
+    mid_pinned_scroll_sync_target();
+    mid_pinned_scroll_anim_start();
+    render_request();
+}
+
 static int
 menu_idx_compare(const void *a, const void *b)
 {
@@ -4794,6 +4987,8 @@ menu_power_row_base(double mh_body)
     return bottom > top ? bottom : top;
 }
 
+static void mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols);
+
 static int
 calc_menu_height(void)
 {
@@ -4805,8 +5000,19 @@ calc_menu_height(void)
         double power_h = menu_settings_row_base() + 2 * POWER_ROW_H + 8
                          + POWER_ACTION_COUNT * POWER_ROW_H + MENU_PADDING;
         double sys_h = sys_column_height();
+        double mid_h = 0;
+        if (g_app.n_mid_pinned > 0) {
+            double pad, cell, gap;
+            int cols;
+            mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+            int mid_rows = (g_app.n_mid_pinned + cols - 1) / cols;
+            /* Top/bottom padding match side padding. */
+            mid_h = pad + mid_rows * cell +
+                    (mid_rows > 0 ? (mid_rows - 1) * gap : 0) + pad;
+        }
         double b = apps_h > power_h ? apps_h : power_h;
         if (sys_h > b) b = sys_h;
+        if (mid_h > b) b = mid_h;
         if ((int)b & 1) b++;
         b += 2;
         if (fabs(b - body) < 0.5) { body = b; break; }
@@ -4822,12 +5028,12 @@ ctx_open(int app_idx, double x, double y)
 {
     g_ctx.open = 1;
     g_ctx.target_app = app_idx;
-    g_ctx.n_items = 2;
+    g_ctx.n_items = 3;
 
     double cw = CTX_WIDTH;
     double ch = g_ctx.n_items * CTX_ROW_HEIGHT;
     double mx = MENU_MARGIN_L;
-    double mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W;
+    double mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
     double mh_body = g_bar.menu_height - PPADDING;
 
     double cx = x + 4;
@@ -7283,6 +7489,7 @@ struct notif_popup {
     int hover_row;
     int hover_trash;
     int hover_clear;
+    int hover_ctrl;
 };
 
 static struct notif_popup g_npop = { 0 };
@@ -7496,6 +7703,19 @@ notif_clear_text_w(void)
     return w;
 }
 
+static int
+notif_nowplay_visible(void)
+{
+    return g_sys.player_bus[0] != 0;
+}
+
+static double
+notif_nowplay_card_h(void)
+{
+    /* Matches the content (thumb + controls) plus card padding. */
+    return 8 + 56.0 + 4 + SYS_CTRL_BTN + 8;
+}
+
 static void
 notifpop_recalc_layout(void)
 {
@@ -7504,7 +7724,8 @@ notifpop_recalc_layout(void)
     g_npop.x = px;
     g_npop.y = 0;
     g_npop.w = pw;
-    g_npop.list_y = NOTIF_HEADER_H + 1 + 4;
+    double nowplay_h = notif_nowplay_visible() ? (notif_nowplay_card_h() + NOTIF_BOX_GAP) : 0.0;
+    g_npop.list_y = NOTIF_HEADER_H + 1 + 4 + nowplay_h;
     g_npop.list_h = NOTIF_VISIBLE_ROWS * NOTIF_ROW_H;
     g_npop.h = g_npop.list_y + g_npop.list_h + NOTIF_LIST_BOTTOM_PAD +
                PPADDING;
@@ -7552,6 +7773,7 @@ notifpop_close(void)
     g_npop.hover_row = -1;
     g_npop.hover_trash = 0;
     g_npop.hover_clear = 0;
+    g_npop.hover_ctrl = -1;
     popup_size_changed();
 }
 
@@ -7592,6 +7814,26 @@ notifpop_clear_hit_test(double px, double py)
     if (!g_npop.open) return 0;
     return in_rect(px, py, g_npop.clear_x, g_npop.clear_y,
                    g_npop.clear_w, g_npop.clear_h);
+}
+
+static int
+notifpop_nowplay_ctrl_hit_test(double px, double py)
+{
+    if (!g_npop.open || !notif_nowplay_visible()) return -1;
+    double card_x = g_npop.rows_x;
+    double card_y = g_npop.y + NOTIF_HEADER_H + 4;
+    double card_w = g_npop.rows_w;
+    double thumb = 56.0;
+    double btn_w = SYS_CTRL_BTN;
+    double gap = 8;
+    double x0 = card_x + (card_w - 3 * btn_w - 2 * gap) / 2.0;
+    double y0 = card_y + 8 + thumb + 4;
+    for (int i = 0; i < 3; i++) {
+        double bx = x0 + i * (btn_w + gap);
+        if (in_rect(px, py, bx, y0, btn_w, btn_w))
+            return i;
+    }
+    return -1;
 }
 
 static int
@@ -7750,7 +7992,9 @@ notifpop_hover_refresh(int on_bar)
     int old_row = g_npop.hover_row;
     int old_trash = g_npop.hover_trash;
     int old_clear = g_npop.hover_clear;
+    int old_ctrl = g_npop.hover_ctrl;
     if (g_npop.open) {
+        g_npop.hover_ctrl = on_bar ? notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_row = on_bar
             ? notifpop_row_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_trash = on_bar && g_npop.hover_row >= 0
@@ -7761,9 +8005,10 @@ notifpop_hover_refresh(int on_bar)
         g_npop.hover_row = -1;
         g_npop.hover_trash = 0;
         g_npop.hover_clear = 0;
+        g_npop.hover_ctrl = -1;
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
-           old_clear != g_npop.hover_clear;
+           old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl;
 }
 
 static PangoFontDescription *
@@ -11448,8 +11693,8 @@ sys_init(void)
 static int
 sys_column_height(void)
 {
-    return 2 * MENU_PADDING + 8 + SYS_THUMB + 6 + SYS_CTRL_BTN + 8 + 1 + 8
-           + SYS_STAT_COUNT * SYS_STAT_H + MENU_PADDING;
+    /* now playing only (no RAM/CPU/GPU stats) */
+    return 2 * MENU_PADDING + 8 + SYS_THUMB + 6 + SYS_CTRL_BTN + MENU_PADDING;
 }
 
 static void
@@ -11535,7 +11780,7 @@ static void
 sys_draw(cairo_t *cr, double mx, double my, double mh_body, double apad)
 {
     (void)mh_body;
-    double sx = mx + POWER_COL_W + MENU_WIDTH;
+    double sx = mx + POWER_COL_W + MENU_WIDTH + MENU_MID_GAP;
     double sxp = sx + SYS_PAD;
     double avail = SYS_COL_W - 2 * SYS_PAD;
     double th_y = my + apad + 2;
@@ -11606,32 +11851,6 @@ sys_draw(cairo_t *cr, double mx, double my, double mh_body, double apad)
         sys_draw_ctrl_glyph(cr, i, bx + btn_w / 2.0, cy + btn_w / 2.0);
     }
 
-    double sy = cy + btn_w + 8;
-    cairo_set_source_rgba(cr, COLOR(PBCOLOR), PBALPHA * 0.7);
-    cairo_set_line_width(cr, 1);
-    cairo_move_to(cr, sx + SYS_PAD, sy);
-    cairo_line_to(cr, sx + SYS_COL_W - SYS_PAD, sy);
-    cairo_stroke(cr);
-    sy += 8;
-
-    static const char *labels[SYS_STAT_COUNT] = { "RAM", "CPU", "GPU" };
-    static const int order[SYS_STAT_COUNT] = {
-        SYS_STAT_CPU, SYS_STAT_GPU, SYS_STAT_RAM,
-    };
-    for (int i = 0; i < SYS_STAT_COUNT; i++) {
-        int k = order[i];
-        unsigned bar_color = g_theme.accent;
-        double ry = sy + i * SYS_STAT_H;
-        sys_draw_text(cr, sxp, ry, 40, SYS_STAT_H, labels[k], SYS_FONT_SMALL,
-                      0.75, 0.75, 0.75, 1.0, PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_LEFT);
-        char pct[16];
-        snprintf(pct, sizeof(pct), "%.0f%%", g_sys.pct[k]);
-        sys_draw_text(cr, sxp + avail - 40, ry, 40, SYS_STAT_H, pct,
-                      SYS_FONT_SMALL, 0.85, 0.85, 0.85, 1.0,
-                      PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_RIGHT);
-        sys_draw_bar(cr, sxp + 44, ry + (SYS_STAT_H - 4) / 2.0,
-                     avail - 88, g_sys.pct[k], bar_color);
-    }
 }
 
 static int
@@ -11686,7 +11905,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 {
     if (!g_bar.menu_open || mh <= 0) return;
 
-    int mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W;
+    int mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
     double r = PRADIUS;
     double mx = MENU_MARGIN_L;
     double my = 0;
@@ -11798,14 +12017,76 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 
     cairo_set_source_rgba(cr, COLOR(PBCOLOR), PBALPHA * 0.7);
     cairo_set_line_width(cr, 1);
-    cairo_move_to(cr, mx + POWER_COL_W, my + apad);
-    cairo_line_to(cr, mx + POWER_COL_W, my + mh_body - MENU_PADDING);
-    cairo_stroke(cr);
+    /* single divider between app list area and blank middle column */
     cairo_move_to(cr, mx + POWER_COL_W + MENU_WIDTH, my + apad);
     cairo_line_to(cr, mx + POWER_COL_W + MENU_WIDTH, my + mh_body - MENU_PADDING);
     cairo_stroke(cr);
 
-    sys_draw(cr, mx, my, mh_body, apad);
+    /* draw mid-pinned apps in the blank middle column (grid of grey blocks) */
+    {
+        double mid_x = mx + POWER_COL_W + MENU_WIDTH;
+        double mid_y = my + apad;
+        double mid_h = mh_body - MENU_PADDING - apad;
+        double pad, cell, gap;
+        int cols;
+        mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+        mid_pinned_clamp_scroll();
+        double gx = mid_x + pad;
+        /* Match top padding to the side padding for visual symmetry. */
+        double top = my + pad;
+        double bottom = my + mh_body - pad;
+        double gy = top - round(g_bar.mid_anim_px);
+        cairo_save(cr);
+        cairo_rectangle(cr, mid_x, top, (double)(SYS_COL_W + MENU_MID_GAP), bottom - top);
+        cairo_clip(cr);
+        for (int i = 0; i < g_app.n_mid_pinned; i++) {
+            int app_idx = g_app.mid_pinned[i];
+            if (app_idx < 0 || app_idx >= g_app.n_apps) continue;
+            int col = i % cols;
+            int row = i / cols;
+            double cx = gx + col * (cell + gap);
+            double cy = gy + row * (cell + gap);
+            if (cy > bottom) break;
+            if (cy + cell < top) continue;
+
+            int hovered = (g_pointer.hover_mid_pinned_idx == i);
+
+            cairo_new_path(cr);
+            cairo_rectangle(cr, cx, cy, cell, cell);
+            cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), hovered ? MENU_HOVER_A : 0.55);
+            cairo_fill(cr);
+
+            cairo_set_source_rgba(cr, COLOR(PBCOLOR), hovered ? 0.9 : 0.55);
+            cairo_set_line_width(cr, 1);
+            cairo_rectangle(cr, cx + 0.5, cy + 0.5, cell - 1, cell - 1);
+            cairo_stroke(cr);
+
+            /* icon inside (smaller than tile; keep cached icon source size unchanged) */
+            draw_icon_fit(cr, g_app.apps[app_idx].icon, cx, cy, cell, cell, (cell - 18) / 2.0, 1);
+
+            {
+                int wins[MAX_WINDOWS_PER_GROUP];
+                int nwin = windows_of_app(&g_app.apps[app_idx], wins, MAX_WINDOWS_PER_GROUP);
+                if (nwin > 0) {
+                    int focused = 0;
+                    for (int wi = 0; wi < nwin; wi++) {
+                        if (wins[wi] >= 0 && wins[wi] < g_n_toplevels &&
+                            g_toplevels[wins[wi]].activated) {
+                            focused = 1;
+                            break;
+                        }
+                    }
+                    double lw = focused ? 28 : 10;
+                    double lh = 3;
+                    cairo_set_source_rgba(cr, COLOR(focused ? g_theme.accent : FG_HEX),
+                                          focused ? 1.0 : 0.9);
+                    cairo_rectangle(cr, cx + (cell - lw) / 2.0, cy + cell - 8, lw, lh);
+                    cairo_fill(cr);
+                }
+            }
+        }
+        cairo_restore(cr);
+    }
 
     if (g_ctx.open) {
         double cr2_x = g_ctx.x;
@@ -11817,6 +12098,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         panel_begin(cr, cr2_x, cr2_y, cw, ch, crad, CTX_SHADOW_W, CTX_SHADOW_A, 0);
 
         const char *pin_label = pinned_is(g_ctx.target_app) ? "Unpin from bar" : "Pin to bar";
+        const char *mid_label = mid_pinned_is(g_ctx.target_app) ? "Unpin from panel" : "Pin to panel";
 
         for (int i = 0; i < g_ctx.n_items; i++) {
             double row_y = cr2_y + i * CTX_ROW_HEIGHT;
@@ -11825,8 +12107,8 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
                 draw_hover_row(cr, cr2_x, row_y, cw, CTX_ROW_HEIGHT,
                                0, MENU_HOVER_A);
             }
-
-            draw_vcenter_text(cr, pl, i == 0 ? pin_label : "Launch", cr2_x + 10,
+            const char *lbl = (i == 0) ? pin_label : (i == 1 ? mid_label : "Launch");
+            draw_vcenter_text(cr, pl, lbl, cr2_x + 10,
                               row_y, CTX_ROW_HEIGHT,
                               COLOR(MENU_FG_HEX), 1.0, 0, 0);
         }
@@ -11867,6 +12149,53 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
     }
 
     cairo_restore(cr);
+}
+
+static void
+mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols)
+{
+    double mid_w = (double)(SYS_COL_W + MENU_MID_GAP);
+    double p = 10;
+    double c = 76.0;
+    double g = 10.0;
+    int ncols = (int)fmax(1.0, floor((mid_w - 2 * p + g) / (c + g)));
+    if (ncols < 1) ncols = 1;
+    /* Center the grid so left/right padding match. */
+    double content_w = ncols * c + (ncols - 1) * g;
+    double pad_x = (mid_w - content_w) / 2.0;
+    if (pad_x < 0) pad_x = p;
+    if (pad) *pad = pad_x;
+    if (cell) *cell = c;
+    if (gap) *gap = g;
+    if (cols) *cols = ncols;
+}
+
+static int
+midpinned_hit_test(double px, double py)
+{
+    if (!g_bar.menu_open) return -1;
+    double mx = MENU_MARGIN_L;
+    double mh_body = g_bar.menu_height - PPADDING;
+    if (mh_body <= 0) return -1;
+    double mid_x = mx + POWER_COL_W + MENU_WIDTH;
+    double pad, cell, gap;
+    int cols;
+    mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+    mid_pinned_clamp_scroll();
+    double gx = mid_x + pad;
+    double top = pad; /* my == 0; top padding matches side padding */
+    double gy = top - round(g_bar.mid_anim_px);
+    for (int i = 0; i < g_app.n_mid_pinned; i++) {
+        int col = i % cols;
+        int rowi = i / cols;
+        double cx = gx + col * (cell + gap);
+        double cy = gy + rowi * (cell + gap);
+        if (cy > mh_body - pad) break;
+        if (cy + cell < top) continue;
+        if (px >= cx && px < cx + cell && py >= cy && py < cy + cell)
+            return i;
+    }
+    return -1;
 }
 
 static int
@@ -13664,6 +13993,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
     }
 
     if (g_npop.open) {
+        notifpop_recalc_layout();
         double px = g_npop.x;
         double py = g_npop.y;
         double pw = g_npop.w;
@@ -13690,6 +14020,70 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_rectangle(cr, px + MENU_PADDING, py + NOTIF_HEADER_H,
                         pw - 2 * MENU_PADDING, 1);
         cairo_fill(cr);
+
+        /* Now Playing section as its own card (hidden when nothing is playing) */
+        if (notif_nowplay_visible()) {
+            double card_x = g_npop.rows_x;
+            double card_y = py + NOTIF_HEADER_H + 4;
+            double card_w = g_npop.rows_w;
+            double card_h = notif_nowplay_card_h();
+
+            cairo_set_source_rgba(cr, COLOR(NOTIF_BOX_HEX), NOTIF_BOX_A);
+            rounded_rect(cr, card_x, card_y, card_w, card_h, 6);
+            cairo_fill(cr);
+
+            double npx = card_x + NOTIF_BOX_PAD;
+            double npy = card_y + 8;
+            double npw = card_w - 2 * NOTIF_BOX_PAD;
+            double thumb = 56.0;
+            /* artwork */
+            cairo_new_path(cr);
+            rounded_rect(cr, npx, npy, thumb, thumb, 4);
+            cairo_set_source_rgba(cr, 0.13, 0.13, 0.13, 1.0);
+            cairo_fill(cr);
+            if (g_sys.art) {
+                cairo_save(cr);
+                rounded_rect(cr, npx, npy, thumb, thumb, 4);
+                cairo_clip(cr);
+                int iw = cairo_image_surface_get_width(g_sys.art);
+                int ih = cairo_image_surface_get_height(g_sys.art);
+                double sc = (iw > ih ? thumb / iw : thumb / ih);
+                double dw = iw * sc, dh = ih * sc;
+                cairo_translate(cr, npx + (thumb - dw) / 2.0, npy + (thumb - dh) / 2.0);
+                cairo_scale(cr, sc, sc);
+                cairo_set_source_surface(cr, g_sys.art, 0, 0);
+                cairo_paint(cr);
+                cairo_restore(cr);
+            }
+            double ntx = npx + thumb + 8;
+            double ntw = npw - thumb - 8;
+            const char *ntitle = g_sys.track[0] ? g_sys.track : "No music";
+            sys_draw_text(cr, ntx, npy, ntw, 18, ntitle, SYS_FONT_SIZE,
+                          COLOR(MENU_FG_HEX), 1.0, PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+            const char *nartist = g_sys.artist[0] ? g_sys.artist : g_sys.album;
+            sys_draw_text(cr, ntx, npy + 17, ntw, 15, nartist ? nartist : "",
+                          SYS_FONT_SMALL, 0.75, 0.75, 0.75, 1.0, PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+            const char *nalbum = (g_sys.artist[0] && g_sys.album[0]) ? g_sys.album : "";
+            sys_draw_text(cr, ntx, npy + 31, ntw, 15, nalbum,
+                          SYS_FONT_SMALL, 0.55, 0.55, 0.55, 1.0, PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+            /* controls */
+            double cy = npy + thumb + 4;
+            double btn_w = SYS_CTRL_BTN;
+            double gap = 8;
+            double x0 = card_x + (card_w - 3 * btn_w - 2 * gap) / 2.0;
+            int has_player = g_sys.player_bus[0] != 0;
+            for (int i = 0; i < 3; i++) {
+                double bx = x0 + i * (btn_w + gap);
+                if (has_player && g_npop.hover_ctrl == i) {
+                    cairo_new_path(cr);
+                    cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
+                    rounded_rect(cr, bx, cy, btn_w, btn_w, 4);
+                    cairo_fill(cr);
+                }
+                cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), has_player ? 0.85 : 0.25);
+                sys_draw_ctrl_glyph(cr, i, bx + btn_w / 2.0, cy + btn_w / 2.0);
+            }
+        }
 
         int can_clear = g_n_notifs > 0;
         cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX),
@@ -14370,6 +14764,7 @@ static void
 menu_hover_reset(void)
 {
     g_pointer.hover_menu_idx = -1;
+    g_pointer.hover_mid_pinned_idx = -1;
     g_pmenu.hover = -1;
     hover_delay_clear(&g_pmenu.tip);
     g_sys.ctrl_hover = -1;
@@ -14461,7 +14856,7 @@ menu_surface_create(struct bar *b)
     struct wl_region *region = wl_compositor_create_region(g_wl.compositor);
     if (region) {
         wl_region_add(region, 0, 0,
-                      MENU_MARGIN_L + MENU_WIDTH + POWER_COL_W + SYS_COL_W,
+                      MENU_MARGIN_L + MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP,
                       b->menu_height);
         wl_surface_set_input_region(surf, region);
         wl_region_destroy(region);
@@ -15504,6 +15899,7 @@ menu_close(struct bar *b)
     b->menu_height = 0;
     osk_menu_layout_changed();
     menu_scroll_anim_cancel();
+    mid_pinned_scroll_anim_cancel();
     menu_hover_reset();
     ctx_close();
     menu_search_clear();
@@ -15608,6 +16004,10 @@ menu_open(struct bar *b)
     b->menu_anim_px = 0;
     b->menu_scroll_target_px = 0;
     menu_scroll_anim_cancel();
+    b->mid_scroll = 0;
+    b->mid_anim_px = 0;
+    b->mid_scroll_target_px = 0;
+    mid_pinned_scroll_anim_cancel();
     g_app.menu_sel = 0;
     menu_filter_update();
     b->menu_height = calc_menu_height();
@@ -16185,10 +16585,12 @@ static int
 menu_hover_refresh(int on_menu)
 {
     int old_idx = g_pointer.hover_menu_idx;
+    int old_mid = g_pointer.hover_mid_pinned_idx;
     int old_phover = g_pmenu.hover;
     int old_ctrl = g_sys.ctrl_hover;
     if (g_bar.menu_open && !g_ctx.open) {
         g_pointer.hover_menu_idx = on_menu ? menu_hit_test(g_pointer.x, g_pointer.y) : -1;
+        g_pointer.hover_mid_pinned_idx = on_menu ? midpinned_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_pmenu.hover = on_menu ? menu_power_hit_test(g_pointer.x, g_pointer.y) : -1;
         hover_delay_set(&g_pmenu.tip, g_pmenu.hover, HOVER_TIP_DELAY_MS);
         g_sys.ctrl_hover = on_menu ? sys_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
@@ -16197,7 +16599,9 @@ menu_hover_refresh(int on_menu)
     } else {
         menu_hover_reset();
     }
-    return old_idx != g_pointer.hover_menu_idx || old_phover != g_pmenu.hover ||
+    return old_idx != g_pointer.hover_menu_idx ||
+           old_mid != g_pointer.hover_mid_pinned_idx ||
+           old_phover != g_pmenu.hover ||
            old_ctrl != g_sys.ctrl_hover;
 }
 
@@ -16647,6 +17051,9 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             if (idx == 0) {
                 pinned_toggle(g_ctx.target_app);
                 ctx_close();
+            } else if (idx == 1) {
+                mid_pinned_toggle(g_ctx.target_app);
+                ctx_close();
             } else {
                 run_cmd(g_app.apps[g_ctx.target_app].exec, g_app.apps[g_ctx.target_app].terminal);
                 menu_close(&g_bar);
@@ -16664,21 +17071,19 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 ctx_open(idx, g_pointer.x, g_pointer.y);
                 g_pointer.hover_ctx_idx = -1;
                 render_request();
-                return;
             }
+            /* Ignore right-clicks on blank/menu-panel areas (including pinned-panel tiles)
+             * so the menu stays open. */
+            return;
         } else if (button == BTN_LEFT) {
             int prow = menu_power_hit_test(g_pointer.x, g_pointer.y);
             if (prow == POWER_SETTINGS_IDX) {
-                /* Focus an existing settings window, otherwise start it with
-                 * the live wallpaper accent. */
                 static int64_t launched_at_ms;
                 launch_or_focus_app("jtsettings", SETTINGS_CMD, &launched_at_ms);
                 menu_close(&g_bar);
                 return;
             }
             if (prow == POWER_LOCK_IDX) {
-                /* Close all popups immediately so the locker can receive keyboard
-                 * focus, then launch with the live wallpaper accent. */
                 static int64_t lock_launched_at_ms;
                 if (now_ms() - lock_launched_at_ms > 1500) {
                     close_all_popups_full();
@@ -16692,9 +17097,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 return;
             }
             if (prow >= 0) {
-                /* systemd: systemctl drives poweroff/reboot/suspend.
-                 * OpenRC + elogind: no systemctl, but loginctl exposes the
-                 * same login1 verbs (and already handles logout for both). */
                 static const char *power_cmds_systemd[POWER_ACTION_COUNT] = {
                     "systemctl suspend",
                     "loginctl terminate-user $USER",
@@ -16721,12 +17123,23 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 mpris_control(mpris_methods[ctrl]);
                 return;
             }
+            int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
+            if (midi >= 0 && midi < g_app.n_mid_pinned) {
+                int app_idx = g_app.mid_pinned[midi];
+                if (app_idx >= 0 && app_idx < g_app.n_apps) {
+                    run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                    menu_close(&g_bar);
+                }
+                return;
+            }
             int idx = menu_hit_test(g_pointer.x, g_pointer.y);
             if (idx >= 0 && idx < g_app.n_apps) {
                 run_cmd(g_app.apps[idx].exec, g_app.apps[idx].terminal);
                 menu_close(&g_bar);
                 return;
             }
+            /* Clicked blank/menu background (or non-interactive area): keep menu open. */
+            return;
         }
     }
 
@@ -17412,6 +17825,20 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
                               g_gpopup.animating ? g_gpopup.anim_target_w : (double)g_gpopup.w,
                               g_gpopup.animating ? g_gpopup.anim_target_h : (double)g_gpopup.h,
                               target);
+            render_request();
+        }
+        return;
+    }
+
+    int over_mid_pinned = on_menu_surface() && popup_coords_safe(t) &&
+                           g_bar.menu_open && !g_ctx.open &&
+                           midpinned_hit_test(g_pointer.x, g_pointer.y) >= 0;
+    if (over_mid_pinned) {
+        int dir = delta < 0 ? -1 : 1;
+        int old = g_bar.mid_scroll;
+        mid_pinned_scroll_set_row(old + dir);
+        if (g_bar.mid_scroll != old) {
+            g_pointer.hover_mid_pinned_idx = midpinned_hit_test(g_pointer.x, g_pointer.y);
             render_request();
         }
         return;
@@ -18467,6 +18894,7 @@ services_init(void)
     apps_load_icons();
     apps_watch_init();
     pinned_load();
+    mid_pinned_load();
     net_update();
     audio_update();
     pw_connect();

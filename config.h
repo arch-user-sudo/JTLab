@@ -104,7 +104,8 @@
  * (album-art thumbnail + track info + transport controls) and RAM/CPU/GPU
  * usage readouts. The app-list scrollbar doubles as the divider between the
  * app column and this column. */
-#define SYS_COL_W       270
+#define MENU_MID_GAP    540
+#define SYS_COL_W       0
 #define SYS_PAD         16
 #define SYS_THUMB       56
 #define SYS_STAT_H      28
@@ -336,9 +337,10 @@
 /* Notification popup (bell click). Solid fixed height; the list scrolls
  * internally with a thin scrollbar when it overflows. */
 #define NOTIF_POPUP_WIDTH   500
-#define NOTIF_VISIBLE_ROWS  5
+#define NOTIF_VISIBLE_ROWS  4
 #define NOTIF_LIST_BOTTOM_PAD (MENU_PADDING - NOTIF_BOX_GAP / 2)
 #define NOTIF_HEADER_H      40
+#define NOTIF_NOWPLAY_H     86
 #define NOTIF_ROW_H         62
 #define NOTIF_TRASH_ICON    13
 #define NOTIF_CLEAR_PAD_X   10
