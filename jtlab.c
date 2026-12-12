@@ -6559,20 +6559,10 @@ static const struct ext_workspace_manager_v1_listener ws_mgr_listener = {
     .finished = ws_mgr_finished,
 };
 
-/* Quick-action row indices. Buttons sharing a row sit side by side; a button
- * alone in its row spans the full width. */
-enum {
-    WS_ACT_ROW_MAIN = 0,   /* Speedtest + Screenshot */
-    WS_ACT_ROWS,
-};
-
 struct ws_popup {
     int open;
     double x, y, w, h;
     int hover_row;
-    /* act_w[r] is the button width in row r, so rows holding different numbers
-     * of buttons can differ */
-    double act_w[WS_ACT_ROWS];
     /* Night light (blue filter) */
     int blue_on;
     int blue_pct;       /* 0-100 filter intensity */
@@ -6582,48 +6572,6 @@ struct ws_popup {
 };
 
 static struct ws_popup g_wspop = { 0 };
-
-/* Quick-action buttons, in display order. Each index maps to hit-test code
- * WS_ACT_HIT_BASE - index and draws the label from here. */
-enum {
-    WS_ACT_SPEEDTEST = 0,
-    WS_ACT_SCREENSHOT,
-    WS_ACT_COUNT,
-};
-
-#define WS_ACT_HIT_BASE (-5)
-
-static const char *const ws_act_label[WS_ACT_COUNT] = {
-    "Speedtest", "Screenshot",
-};
-
-/* Which row each action sits in, top to bottom. */
-static const unsigned char ws_act_row[WS_ACT_COUNT] = {
-    [WS_ACT_SPEEDTEST]  = WS_ACT_ROW_MAIN,
-    [WS_ACT_SCREENSHOT] = WS_ACT_ROW_MAIN,
-};
-
-/* Actions in the given row. */
-static int
-ws_act_row_n(int row)
-{
-    int n = 0;
-    for (int i = 0; i < WS_ACT_COUNT; i++)
-        if (ws_act_row[i] == row) n++;
-    return n;
-}
-
-/* Most buttons in any single row -- the row that sets the popup's width. */
-static int
-ws_act_row_max(void)
-{
-    int m = 0;
-    for (int r = 0; r < WS_ACT_ROWS; r++) {
-        int n = ws_act_row_n(r);
-        if (n > m) m = n;
-    }
-    return m;
-}
 
 static int
 wspop_rows(void)
@@ -6636,19 +6584,9 @@ wspop_width(void)
 {
     int n = wspop_rows();
     double ws_w = MENU_PADDING * 2 + n * WS_BTN_SIZE + (n - 1) * WS_BTN_GAP;
-    double wp_w = MENU_PADDING * 2 + 8 + WS_WP_ICON + 8 + 80;
     double blue_w = MENU_PADDING * 2 + 8 + 64 + 16 + 46 +
                     BLUE_TOGGLE_W + BLUE_TOGGLE_RPAD;
-    /* Set by the row with the most buttons: each needs room for its icon and
-     * label, and the buttons in a row are separated by WS_ACT_BTN_GAP. */
-    int row_max = ws_act_row_max();
-    double act_w = MENU_PADDING * 2 +
-                   row_max * (WS_ACT_PAD + WS_WP_ICON + 8 + WS_ACT_LABEL_W) +
-                   (row_max - 1) * WS_ACT_BTN_GAP;
-    double m = ws_w > wp_w ? ws_w : wp_w;
-    if (blue_w > m) m = blue_w;
-    if (act_w > m) m = act_w;
-    return m;
+    return ws_w > blue_w ? ws_w : blue_w;
 }
 
 /* The bar's top-row popups (workspaces, volume, weather, calendar) all share
@@ -6666,9 +6604,7 @@ popup_panel_width(void)
 static double
 wspop_body_h(void)
 {
-    return MENU_PADDING + WS_WP_BTN_H + MENU_PADDING +
-           WS_ACT_ROWS * (WS_WP_BTN_H + MENU_PADDING) +
-           BLUE_BOX_H + MENU_PADDING + WS_BTN_SIZE + MENU_PADDING;
+    return MENU_PADDING + BLUE_BOX_H + MENU_PADDING + WS_BTN_SIZE + MENU_PADDING;
 }
 
 static int
@@ -6679,55 +6615,15 @@ wspop_height(void)
 
 /* Row tops, all derived so drawing and hit-testing cannot drift apart. */
 static double
-wspop_wall_y(void)
-{
-    return g_wspop.y + MENU_PADDING;
-}
-
-/* Top of the quick-action row (Speedtest/Screenshot). */
-static double
-wspop_act_row_y(int r)
-{
-    return wspop_wall_y() + WS_WP_BTN_H + MENU_PADDING +
-           r * (WS_WP_BTN_H + MENU_PADDING);
-}
-
-static double
 wspop_blue_y(void)
 {
-    return wspop_act_row_y(WS_ACT_ROWS - 1) + WS_WP_BTN_H + MENU_PADDING;
+    return g_wspop.y + MENU_PADDING;
 }
 
 static double
 wspop_ws_y(void)
 {
     return wspop_blue_y() + BLUE_BOX_H + MENU_PADDING;
-}
-
-/* Geometry of quick-action button i. Buttons in a row share the inner width
- * evenly; a button alone in its row spans all of it. Col is the button's
- * position within its own row. */
-static double
-wspop_act_x(int i)
-{
-    int r = ws_act_row[i];
-    int col = 0;
-    for (int k = 0; k < i; k++)
-        if (ws_act_row[k] == r) col++;
-    return g_wspop.x + MENU_PADDING +
-           col * (g_wspop.act_w[ws_act_row[i]] + WS_ACT_BTN_GAP);
-}
-
-static double
-wspop_act_w(int i)
-{
-    return g_wspop.act_w[ws_act_row[i]];
-}
-
-static double
-wspop_act_y(int i)
-{
-    return wspop_act_row_y(ws_act_row[i]);
 }
 
 static void
@@ -6742,14 +6638,6 @@ wspop_open(void)
     g_wspop.y = 0;
     g_wspop.w = pw;
     g_wspop.h = wspop_body_h();
-
-    /* Quick-action rows: split each row's share of the inner width evenly
-     * between that row's buttons */
-    for (int r = 0; r < WS_ACT_ROWS; r++) {
-        int n = ws_act_row_n(r);
-        g_wspop.act_w[r] = (pw - MENU_PADDING * 2 -
-                            (n - 1) * WS_ACT_BTN_GAP) / n;
-    }
 
     /* Night light block geometry */
     double bl_y = wspop_blue_y();
@@ -6782,18 +6670,6 @@ static int
 wspop_hit_test(double px, double py)
 {
     if (!g_wspop.open) return -1;
-
-    /* Wallpaper button row (returned as -2) */
-    double wp_y = wspop_wall_y();
-    if (in_rect(px, py, g_wspop.x, wp_y, g_wspop.w, WS_WP_BTN_H))
-        return -2;
-
-    /* Quick-action buttons (returned as -5, -6) */
-    for (int i = 0; i < WS_ACT_COUNT; i++) {
-        if (in_rect(px, py, wspop_act_x(i), wspop_act_y(i),
-                    wspop_act_w(i), WS_WP_BTN_H))
-            return WS_ACT_HIT_BASE - i;
-    }
 
     /* Night light toggle (returned as -3) */
     if (in_rect(px, py, g_wspop.blue_toggle_x, g_wspop.blue_toggle_y,
@@ -7522,6 +7398,7 @@ struct notif_popup {
     int hover_trash;
     int hover_clear;
     int hover_ctrl;
+    int hover_action;
 };
 
 static struct notif_popup g_npop = { 0 };
@@ -7742,6 +7619,53 @@ notif_nowplay_card_h(void)
     return 8 + 56.0 + 4 + SYS_CTRL_BTN + 8;
 }
 
+#define NOTIF_ACTIONS_COUNT 3
+#define NOTIF_ACTION_H 48.0
+
+static double
+notif_actions_card_h(void)
+{
+    return 8 + NOTIF_ACTION_H + 8;
+}
+
+/* Height of everything pinned below the notification list: the Now Playing
+ * card and the quick-actions card, plus the gaps around them. */
+static double
+notif_bottom_cards_h(void)
+{
+    return NOTIF_BOX_GAP + notif_nowplay_card_h() + NOTIF_BOX_GAP +
+           notif_actions_card_h() + PPADDING;
+}
+
+/* Logical height of the output the bar sits on. The notification panel runs
+ * from the bar all the way up to the top of this, so it needs the screen size
+ * in the same surface-local units the flyout strip uses. */
+static double
+bar_screen_height(void)
+{
+    int best = -1;
+    double best_d = 0;
+    for (int i = 0; i < g_n_outputs; i++) {
+        struct output_entry *o = g_outputs[i];
+        if (!o || o->w <= 0 || o->h <= 0) continue;
+        int sc = o->scale > 0 ? o->scale : 1;
+        double logw = (double)o->w / (double)sc;
+        double d = fabs(logw - (double)g_bar.width);
+        if (best < 0 || d < best_d) {
+            best = i;
+            best_d = d;
+        }
+    }
+    if (best >= 0) {
+        struct output_entry *o = g_outputs[best];
+        int sc = o->scale > 0 ? o->scale : 1;
+        return (double)o->h / (double)sc;
+    }
+    /* No output information yet (or the compositor never sent a mode): fall
+     * back to a common panel height so the panel stays usable. */
+    return 1080.0;
+}
+
 static void
 notifpop_recalc_layout(void)
 {
@@ -7750,11 +7674,21 @@ notifpop_recalc_layout(void)
     g_npop.x = px;
     g_npop.y = 0;
     g_npop.w = pw;
-    double nowplay_h = notif_nowplay_card_h() + NOTIF_BOX_GAP;
-    g_npop.list_y = NOTIF_HEADER_H + 1 + 4 + nowplay_h;
-    g_npop.list_h = NOTIF_VISIBLE_ROWS * NOTIF_ROW_H;
-    g_npop.h = g_npop.list_y + g_npop.list_h + NOTIF_LIST_BOTTOM_PAD +
-               PPADDING;
+
+    /* The notification list fills the middle. The Now Playing card and the
+     * quick-actions card (Speedtest / Wallpaper / Screenshot) are pinned to the
+     * bottom, in that order. */
+    double bottom_h = notif_bottom_cards_h();
+
+    g_npop.list_y = NOTIF_HEADER_H + 1 + 4;
+
+    /* Stretch from the bar up to the top of the screen. */
+    double full_h = bar_screen_height() - BAR_HEIGHT;
+    double list_h = full_h - g_npop.list_y - bottom_h;
+    if (list_h < NOTIF_ROW_H) list_h = NOTIF_ROW_H;
+    g_npop.list_h = list_h;
+    g_npop.h = g_npop.list_y + g_npop.list_h + bottom_h;
+
     g_npop.max_scroll = fmax(0.0, g_n_notifs * NOTIF_ROW_H - g_npop.list_h);
     if (g_npop.scroll > g_npop.max_scroll) g_npop.scroll = g_npop.max_scroll;
     if (g_npop.scroll < 0) g_npop.scroll = 0;
@@ -7777,6 +7711,7 @@ notifpop_recalc_layout(void)
 }
 
 static void mpris_refresh(void);
+static void wlp_reposition(void);
 
 static void
 notifpop_open(void)
@@ -7787,6 +7722,7 @@ notifpop_open(void)
     notif_store_save();
     mpris_refresh();
     notifpop_recalc_layout();
+    wlp_reposition();
     popup_size_changed();
 }
 
@@ -7803,6 +7739,8 @@ notifpop_close(void)
     g_npop.hover_trash = 0;
     g_npop.hover_clear = 0;
     g_npop.hover_ctrl = -1;
+    g_npop.hover_action = -1;
+    wlp_reposition();
     popup_size_changed();
 }
 
@@ -7845,12 +7783,90 @@ notifpop_clear_hit_test(double px, double py)
                    g_npop.clear_w, g_npop.clear_h);
 }
 
+static void wlp_open(void);
+static void wlp_close(void);
+static void shot_begin(void);
+static void osk_close(void);
+static void osk_resume(void);
+static int focus_app_window(const char *app_id);
+static void launch_or_focus_app(const char *app_id, const char *cmd, int64_t *launched_at_ms);
+
+static int
+notifpop_action_hit_test(double px, double py)
+{
+    if (!g_npop.open) return -1;
+    double card_x = g_npop.rows_x;
+    double card_y = g_npop.y + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP +
+                    notif_nowplay_card_h() + NOTIF_BOX_GAP;
+    double card_w = g_npop.rows_w;
+    double gap = 8.0;
+    double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
+    double y0 = card_y + 8;
+    for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
+        double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
+        if (in_rect(px, py, bx, y0, btn_w, NOTIF_ACTION_H))
+            return i;
+    }
+    return -1;
+}
+
+
+/* Focus the first toplevel owned by app_id.  Returns 1 if one was found (and
+ * activated), 0 if the app has no window yet. */
+static int
+focus_app_window(const char *app_id)
+{
+    for (int i = 0; i < g_n_toplevels; i++) {
+        const char *id = g_toplevels[i].app_id;
+        if (id && strcasecmp(id, app_id) == 0) {
+            zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[i].handle,
+                                                     g_wl.seat);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Focus an existing app window, otherwise launch it. Debounce launches. */
+static void
+launch_or_focus_app(const char *app_id, const char *cmd, int64_t *launched_at_ms)
+{
+    if (!focus_app_window(app_id) && now_ms() - *launched_at_ms > 1500) {
+        theme_run_app_ex(cmd, rainbow_timer_id != 0);
+        *launched_at_ms = now_ms();
+    }
+}
+static void
+notifpop_action_activate(int idx)
+{
+    if (idx == 0) {
+        static int64_t launched_at_ms;
+        launch_or_focus_app("jtspeedtest", SPEEDTEST_CMD, &launched_at_ms);
+    } else if (idx == 1) {
+        /* Toggle the picker while keeping the notification panel open. The
+         * picker sits on top of the bar like every other flyout, and the strip
+         * is sized to the taller panel, so neither pushes the other off-screen. */
+        if (g_wlp.open) {
+            wlp_close();
+            osk_resume();
+        } else {
+            if (g_osk.open) {
+                g_osk.suspended = 1;
+                osk_close();
+            }
+            wlp_open();
+        }
+    } else if (idx == 2) {
+        shot_begin();
+    }
+}
+
 static int
 notifpop_nowplay_ctrl_hit_test(double px, double py)
 {
     if (!g_npop.open) return -1;
     double card_x = g_npop.rows_x;
-    double card_y = g_npop.y + NOTIF_HEADER_H + 4;
+    double card_y = g_npop.y + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP;
     double card_w = g_npop.rows_w;
     double thumb = 56.0;
     double btn_w = SYS_CTRL_BTN;
@@ -8022,7 +8038,9 @@ notifpop_hover_refresh(int on_bar)
     int old_trash = g_npop.hover_trash;
     int old_clear = g_npop.hover_clear;
     int old_ctrl = g_npop.hover_ctrl;
+    int old_action = g_npop.hover_action;
     if (g_npop.open) {
+        g_npop.hover_action = on_bar ? notifpop_action_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_ctrl = on_bar ? notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_row = on_bar
             ? notifpop_row_hit_test(g_pointer.x, g_pointer.y) : -1;
@@ -8035,9 +8053,11 @@ notifpop_hover_refresh(int on_bar)
         g_npop.hover_trash = 0;
         g_npop.hover_clear = 0;
         g_npop.hover_ctrl = -1;
+        g_npop.hover_action = -1;
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
-           old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl;
+           old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl ||
+           old_action != g_npop.hover_action;
 }
 
 static PangoFontDescription *
@@ -8326,6 +8346,19 @@ wlp_height(void)
     return content;
 }
 
+/* Position the picker at the bottom of the shared flyout strip, directly on
+ * top of the bar. The notification panel now runs the full screen height, so
+ * the strip is tall; anchoring to its bottom keeps the picker where it belongs
+ * instead of floating up near the middle of the screen. */
+static void
+wlp_reposition(void)
+{
+    if (!g_wlp.open) return;
+    double strip = bar_y_offset();
+    double y = strip - g_wlp.h;
+    g_wlp.y = y > 0 ? y : 0;
+}
+
 static void
 wlp_open(void)
 {
@@ -8347,9 +8380,9 @@ wlp_open(void)
     double pw = wlp_width();
     double ph = wlp_height();
     g_wlp.x = popup_place_x(g_bar.width / 2.0, pw, PPADDING);
-    g_wlp.y = 0;
     g_wlp.w = pw;
     g_wlp.h = ph;
+    wlp_reposition();
 
     int rows = wlp_rows();
     int step = WALL_THUMB_H + WALL_LABEL_H + WALL_THUMB_GAP;
@@ -12379,176 +12412,6 @@ ws_button_draw(cairo_t *cr, double bx, double by, const char *label,
                   PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_CENTER);
 }
 
-/* Outline/hover box shared by every full-width row button in the workspace
- * popup (wallpaper, quick actions). Returns the x for the row's content. */
-static double
-wspop_row_box_draw(cairo_t *cr, double bx, double by, double bw, int hover)
-{
-    if (hover) {
-        draw_hover_row(cr, bx, by, bw, WS_WP_BTN_H, WS_WP_BTN_R,
-                       MENU_HOVER_A);
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.8);
-    } else {
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.45);
-    }
-    cairo_set_line_width(cr, 1.2);
-    cairo_new_path(cr);
-    rounded_rect(cr, bx, by, bw, WS_WP_BTN_H, WS_WP_BTN_R);
-    cairo_stroke(cr);
-    return bx + WS_ACT_PAD;
-}
-
-/* Every icon in the workspace popup occupies exactly the WS_WP_ICON square, so
- * the icons in a row line up. The icons below are drawn on a unit grid (0..1 in
- * both axes, origin at the top-left of that square) and scaled by isz; each one
- * is built to touch all four edges. Keep it that way when editing them, and
- * mirror it in the wallpaper and night-light icons above. */
-
-/* Speedtest icon: four ascending signal bars filling the unit square. */
-static void
-wspop_speedtest_icon(cairo_t *cr, double ix, double iy, double isz)
-{
-    enum { NBARS = 4 };
-    static const double frac_h[NBARS] = { 0.34, 0.56, 0.78, 1.0 };
-    const double bar_w = 0.15;
-    /* Spread the bars so the first starts at 0 and the last ends at 1 */
-    const double step = (1.0 - bar_w) / (NBARS - 1);
-
-    for (int i = 0; i < NBARS; i++) {
-        double w = isz * bar_w;
-        double h = isz * frac_h[i];
-        cairo_new_path(cr);
-        rounded_rect(cr, ix + i * step * isz, iy + isz - h, w, h, w / 2.0);
-        cairo_fill(cr);
-    }
-}
-
-/* Screenshot icon: camera body with a viewfinder bump and a lens ring, filling
- * the unit square (bump occupies the top fifth, body the rest). The body and
- * lens are stroked, so they are inset by WS_ICON_INSET to keep their ink on the
- * same square as the filled bump. */
-static void
-wspop_camera_icon(cairo_t *cr, double ix, double iy, double isz)
-{
-    const double bump_h  = 0.20;   /* top of square to top of body */
-    const double bump_x0 = 0.28, bump_x1 = 0.72;
-    const double lens_r  = 0.24;
-    const double body_y  = bump_h * isz;
-
-    /* viewfinder bump (filled: no inset needed) */
-    cairo_new_path(cr);
-    cairo_move_to(cr, ix + bump_x0 * isz, iy + body_y);
-    cairo_line_to(cr, ix + (bump_x0 + 0.07) * isz, iy);
-    cairo_line_to(cr, ix + (bump_x1 - 0.07) * isz, iy);
-    cairo_line_to(cr, ix + bump_x1 * isz, iy + body_y);
-    cairo_close_path(cr);
-    cairo_fill(cr);
-
-    /* body */
-    cairo_new_path(cr);
-    rounded_rect(cr, ix + WS_ICON_INSET, iy + body_y + WS_ICON_INSET,
-                 isz - WS_ICON_LW, isz - body_y - WS_ICON_LW, isz * 0.16);
-    cairo_stroke(cr);
-
-    /* lens */
-    cairo_new_path(cr);
-    cairo_arc(cr, ix + isz * 0.5, iy + body_y + (isz - body_y) / 2.0,
-              isz * lens_r - WS_ICON_INSET, 0, 2 * M_PI);
-    cairo_stroke(cr);
-}
-
-/* One quick-action button of the workspace popup. */
-static void
-wspop_action_draw(cairo_t *cr, int i)
-{
-    double bx = wspop_act_x(i);
-    double bw = wspop_act_w(i);
-    double by = wspop_act_y(i);
-    int hover = (g_wspop.hover_row == WS_ACT_HIT_BASE - i);
-
-    double ix = wspop_row_box_draw(cr, bx, by, bw, hover);
-    double isz = WS_WP_ICON;
-    double iy = by + (WS_WP_BTN_H - isz) / 2.0;
-
-    cairo_set_source_rgba(cr, COLOR(FG_HEX), hover ? 1.0 : 0.7);
-    cairo_set_line_width(cr, WS_ICON_LW);
-    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    switch (i) {
-    case WS_ACT_SCREENSHOT:
-        wspop_camera_icon(cr, ix, iy, isz);
-        break;
-    default:
-        wspop_speedtest_icon(cr, ix, iy, isz);
-        break;
-    }
-
-    sys_draw_text(cr, ix + isz + 8, by, bw - (isz + 8) - WS_ACT_PAD, WS_WP_BTN_H,
-                  ws_act_label[i], FONT_SIZE,
-                  COLOR(FG_HEX), hover ? 1.0 : 0.8,
-                  PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_LEFT);
-}
-
-/* Screenshot: the bar's own region selector dims every output, then captures
- * the chosen area with wlr-screencopy and writes it to
- * ~/Screenshots/screenshot-<unix-time>.png.  A plain click captures the whole
- * output.  No external slurp/grim/notify-send is involved. */
-static void
-wspop_action_screenshot(void)
-{
-    shot_begin();
-}
-
-/* Focus the first toplevel owned by app_id.  Returns 1 if one was found (and
- * activated), 0 if the app has no window yet.  Companion apps use this so a
- * second click raises the running app instead of closing it. */
-static int
-focus_app_window(const char *app_id)
-{
-    for (int i = 0; i < g_n_toplevels; i++) {
-        const char *id = g_toplevels[i].app_id;
-        if (id && strcasecmp(id, app_id) == 0) {
-            zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[i].handle,
-                                                     g_wl.seat);
-            return 1;
-        }
-    }
-    return 0;
-}
-
-/* Focus an existing app window, otherwise launch it with the live accent and
- * rainbow flag when rainbow mode is active. Debounces launches to avoid
- * double-spawns on rapid clicks. */
-static void
-launch_or_focus_app(const char *app_id, const char *cmd, int64_t *launched_at_ms)
-{
-    if (!focus_app_window(app_id) && now_ms() - *launched_at_ms > 1500) {
-        theme_run_app_ex(cmd, rainbow_timer_id != 0);
-        *launched_at_ms = now_ms();
-    }
-}
-
-/* Runs the action behind quick-action button i. */
-static void
-wspop_action_activate(int i)
-{
-    switch (i) {
-    case WS_ACT_SCREENSHOT:
-        wspop_action_screenshot();
-        break;
-    case WS_ACT_SPEEDTEST: {
-        /* jtspeedtest opens its own native Wayland window, so no terminal
-         * wrapper is needed.  A click focuses the window if it is already
-         * up, otherwise launches it. */
-        static int64_t launched_at_ms;
-        launch_or_focus_app("jtspeedtest", SPEEDTEST_CMD, &launched_at_ms);
-        break;
-    }
-    default:
-        break;
-    }
-}
-
 /* ---------------------------------------------------------------------------
  * On-screen keyboard layout, drawing and key injection
  * ------------------------------------------------------------------------- */
@@ -12718,7 +12581,14 @@ flyout_other_height(void)
     int ch = g_calpop.open ? calpop_height() : 0;
     int wlh = g_wlp.open ? wlp_height() : 0;
     int xxh = g_wxpop.open ? wxpop_height() : 0;
-    int base = ph + cph + vh + th + wh + nh + ch + wlh + xxh;
+    /* Flyouts share one strip and are normally mutually exclusive, so the
+     * tallest open panel sets the strip height. Taking the max (instead of the
+     * sum) lets the wallpaper picker overlay the full-height notification
+     * panel without pushing the strip off the top of the screen. */
+    int base = 0;
+    int hs[] = { ph, cph, vh, th, wh, nh, ch, wlh, xxh };
+    for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++)
+        if (hs[i] > base) base = hs[i];
     if (base == 0) {
         int tip_h = bar_app_tip_popup_h();
         if (tip_h > 0) base = tip_h + 5; /* 5px gap above bar */
@@ -12753,11 +12623,17 @@ osk_recalc_geometry(void)
     if (g_bar.menu_open) {
         /* The launcher panel occupies the left edge of the bar. Slide the
          * keyboard clear of it, leaving the same gap a panel keeps from the
-         * bar, and keep it on screen if the output is too narrow. */
-        double menu_right = MENU_MARGIN_L + MENU_WIDTH + POWER_COL_W + SYS_COL_W;
+         * bar. The launcher is power column + app list + mid-pinned column, so
+         * the right edge has to include MENU_MID_GAP as well. If the output is
+         * too narrow to fit both side by side, push the keyboard as far right
+         * as it can go instead of leaving it centred behind the launcher. */
+        double menu_right = MENU_MARGIN_L + POWER_COL_W + MENU_WIDTH +
+                            MENU_MID_GAP + SYS_COL_W;
+        double max_x = g_bar.width - PPADDING - g_osk.w;
+        if (max_x < 0) max_x = 0;
         double shifted = menu_right + PPADDING;
-        if (shifted + g_osk.w <= g_bar.width - PPADDING)
-            x = shifted;
+        if (shifted > max_x) shifted = max_x;
+        x = shifted;
     }
     g_osk.x_target = x;
     g_osk.y = 0.0;
@@ -13310,11 +13186,12 @@ draw_osk_icon(cairo_t *cr, double x, double y, double sz, int active)
     cairo_stroke(cr);
 }
 
-/* The nine flyouts that hang off the top of the bar. They live on their
- * own layer surface rather than being stacked into the bar's buffer, so
- * opening one no longer reallocates the bar or makes it repaint. Exactly
- * one is open at a time (close_sibling_popups), which is what lets them
- * share the single strip; bar_y_offset() is what sizes it. */
+/* The flyouts that hang off the top of the bar. They live on their own layer
+ * surface rather than being stacked into the bar's buffer, so opening one no
+ * longer reallocates the bar or makes it repaint. They normally close their
+ * siblings on open, but the wallpaper picker can deliberately overlay the
+ * notification panel; either way they share the one strip, and
+ * bar_y_offset() is what sizes it. */
 static void
 flyout_draw(cairo_t *cr, PangoLayout *pl)
 {
@@ -13755,49 +13632,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
 
-        /* Wallpaper button (top row) */
-        {
-            double wbx = px + MENU_PADDING;
-            double wby = wspop_wall_y();
-            double wbw = pw - MENU_PADDING * 2;
-            int wp_hover = (g_wspop.hover_row == -2);
-
-            double ix = wspop_row_box_draw(cr, wbx, wby, wbw, wp_hover);
-
-            /* Picture icon */
-            double isz = WS_WP_ICON;
-            double iy = wby + (WS_WP_BTN_H - isz) / 2.0;
-            double ia = wp_hover ? 1.0 : 0.7;
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), ia);
-            cairo_set_line_width(cr, WS_ICON_LW);
-            cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-            cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-            /* frame (inset so its stroke lands on the WS_WP_ICON square) */
-            cairo_new_path(cr);
-            rounded_rect(cr, ix + WS_ICON_INSET, iy + WS_ICON_INSET,
-                         isz - WS_ICON_LW, isz - WS_ICON_LW, 2);
-            cairo_stroke(cr);
-            /* mountain peaks */
-            cairo_move_to(cr, ix + 2, iy + isz - 3);
-            cairo_line_to(cr, ix + isz / 2.0 - 1, iy + 4);
-            cairo_line_to(cr, ix + isz - 2, iy + isz - 3);
-            cairo_stroke(cr);
-            /* sun dot */
-            cairo_arc(cr, ix + isz - 4, iy + 4, 1.5, 0, 2 * M_PI);
-            cairo_fill(cr);
-
-            /* Label */
-            sys_draw_text(cr, ix + isz + 8, wby, wbw - isz - 20, WS_WP_BTN_H,
-                          "Wallpaper", FONT_SIZE,
-                          COLOR(FG_HEX), wp_hover ? 1.0 : 0.8,
-                          PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_LEFT);
-        }
-
-        /* Quick-action row: Speedtest / Screenshot */
-        for (int i = 0; i < WS_ACT_COUNT; i++)
-            wspop_action_draw(cr, i);
-
-        /* Night light box (blue filter) -- header + slider, wallpaper-button style */
+        /* Night light box (blue filter) -- header + slider */
         {
             double bl_y = wspop_blue_y();
             double box_x = px + MENU_PADDING;
@@ -14159,10 +13994,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         /* Now Playing section as its own card (always shown). */
         {
             double card_x = g_npop.rows_x;
-            double card_y = py + NOTIF_HEADER_H + 4;
+            double card_y = py + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP;
             double card_w = g_npop.rows_w;
             double card_h = notif_nowplay_card_h();
 
+            cairo_new_path(cr);
             cairo_set_source_rgba(cr, COLOR(NOTIF_BOX_HEX), NOTIF_BOX_A);
             rounded_rect(cr, card_x, card_y, card_w, card_h, 6);
             cairo_fill(cr);
@@ -14178,6 +14014,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             cairo_fill(cr);
             if (g_sys.art) {
                 cairo_save(cr);
+                cairo_new_path(cr);
                 rounded_rect(cr, npx, npy, thumb, thumb, 4);
                 cairo_clip(cr);
                 int iw = cairo_image_surface_get_width(g_sys.art);
@@ -14204,11 +14041,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             /* controls */
             double cy = npy + thumb + 4;
             double btn_w = SYS_CTRL_BTN;
-            double gap = 8;
-            double x0 = card_x + (card_w - 3 * btn_w - 2 * gap) / 2.0;
+            double gapb = 8;
+            double x0 = card_x + (card_w - 3 * btn_w - 2 * gapb) / 2.0;
             int has_player = g_sys.player_bus[0] != 0;
             for (int i = 0; i < 3; i++) {
-                double bx = x0 + i * (btn_w + gap);
+                double bx = x0 + i * (btn_w + gapb);
                 if (has_player && g_npop.hover_ctrl == i) {
                     cairo_new_path(cr);
                     cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
@@ -14217,6 +14054,113 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                 }
                 cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), has_player ? 0.85 : 0.25);
                 sys_draw_ctrl_glyph(cr, i, bx + btn_w / 2.0, cy + btn_w / 2.0);
+            }
+        }
+
+        /* Quick actions card (Speedtest / Wallpaper / Screenshot) at bottom */
+        {
+            double card_x = g_npop.rows_x;
+            double card_y = py + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP +
+                            notif_nowplay_card_h() + NOTIF_BOX_GAP;
+            double card_w = g_npop.rows_w;
+            double card_h = notif_actions_card_h();
+            static const char *labels[NOTIF_ACTIONS_COUNT] = {
+                "Speedtest", "Wallpaper", "Screenshot"
+            };
+
+            cairo_new_path(cr);
+            cairo_set_source_rgba(cr, COLOR(NOTIF_BOX_HEX), NOTIF_BOX_A);
+            rounded_rect(cr, card_x, card_y, card_w, card_h, 6);
+            cairo_fill(cr);
+
+            double gap = 8.0;
+            double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
+            double by = card_y + 8;
+            for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
+                double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
+                int hover = (g_npop.hover_action == i);
+                cairo_new_path(cr);
+                if (hover) {
+                    cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
+                    rounded_rect(cr, bx, by, btn_w, NOTIF_ACTION_H, 6);
+                    cairo_fill(cr);
+                    cairo_new_path(cr);
+                    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.20);
+                    cairo_set_line_width(cr, 1.0);
+                    rounded_rect(cr, bx, by, btn_w, NOTIF_ACTION_H, 6);
+                    cairo_stroke(cr);
+                } else {
+                    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
+                    rounded_rect(cr, bx, by, btn_w, NOTIF_ACTION_H, 6);
+                    cairo_fill(cr);
+                    cairo_new_path(cr);
+                    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.10);
+                    cairo_set_line_width(cr, 1.0);
+                    rounded_rect(cr, bx, by, btn_w, NOTIF_ACTION_H, 6);
+                    cairo_stroke(cr);
+                }
+
+                /* icon + label */
+                double ix = bx + 10;
+                double iy = by + (NOTIF_ACTION_H - WS_WP_ICON) / 2.0;
+                double ia = hover ? 1.0 : 0.75;
+                cairo_set_source_rgba(cr, COLOR(FG_HEX), ia);
+                cairo_set_line_width(cr, WS_ICON_LW);
+                cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+                cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+                if (i == 0) {
+                    /* speedometer */
+                    double cxg = ix + WS_WP_ICON / 2.0;
+                    double cyg = iy + WS_WP_ICON / 2.0 + 2;
+                    double rr = WS_WP_ICON / 2.0 - WS_ICON_INSET;
+                    cairo_new_path(cr);
+                    cairo_arc(cr, cxg, cyg, rr, M_PI, 2 * M_PI);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_move_to(cr, cxg - rr, cyg);
+                    cairo_line_to(cr, cxg + rr, cyg);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_move_to(cr, cxg, cyg);
+                    cairo_line_to(cr, cxg + 4, cyg - 4);
+                    cairo_stroke(cr);
+                } else if (i == 1) {
+                    /* picture/frame */
+                    cairo_new_path(cr);
+                    rounded_rect(cr, ix + WS_ICON_INSET, iy + WS_ICON_INSET,
+                                 WS_WP_ICON - WS_ICON_LW, WS_WP_ICON - WS_ICON_LW, 2);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_move_to(cr, ix + 2, iy + WS_WP_ICON - 3);
+                    cairo_line_to(cr, ix + WS_WP_ICON / 2.0 - 1, iy + 4);
+                    cairo_line_to(cr, ix + WS_WP_ICON - 2, iy + WS_WP_ICON - 3);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_arc(cr, ix + WS_WP_ICON - 4, iy + 4, 1.5, 0, 2 * M_PI);
+                    cairo_fill(cr);
+                } else {
+                    /* camera */
+                    double cam_h = WS_WP_ICON - 6;
+                    double cam_y = iy + (WS_WP_ICON - cam_h) / 2.0;
+                    double cam_w = WS_WP_ICON - 2;
+                    double cam_x = ix + 1;
+                    cairo_new_path(cr);
+                    rounded_rect(cr, cam_x, cam_y, cam_w, cam_h, 2);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_arc(cr, cam_x + cam_w / 2.0, cam_y + cam_h / 2.0 + 1, 2.8, 0, 2 * M_PI);
+                    cairo_stroke(cr);
+                    cairo_new_path(cr);
+                    cairo_move_to(cr, cam_x + cam_w - 5, cam_y);
+                    cairo_line_to(cr, cam_x + cam_w - 3, cam_y - 2);
+                    cairo_line_to(cr, cam_x + cam_w - 1, cam_y);
+                    cairo_stroke(cr);
+                }
+
+                sys_draw_text(cr, ix + WS_WP_ICON + 7, by, btn_w - (WS_WP_ICON + 20), NOTIF_ACTION_H,
+                              labels[i], SYS_FONT_SMALL,
+                              COLOR(FG_HEX), hover ? 1.0 : 0.85,
+                              PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
             }
         }
 
@@ -17119,29 +17063,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (popup_coords_safe(time) && g_wspop.open && on_flyout_surface()) {
         int row = wspop_hit_test(g_pointer.x, g_pointer.y);
-        if (row == -2) {
-            wspop_close();
-            /* The wallpaper picker is the one flyout that dismisses the
-             * keyboard; remember it was open so closing the picker brings it
-             * back. */
-            if (g_osk.open) {
-                g_osk.suspended = 1;
-                osk_close();
-            }
-            wlp_open();
-            render_request();
-            return;
-        }
-        /* Quick-action buttons: hit codes WS_ACT_HIT_BASE - i for i in
-         * [0, WS_ACT_COUNT), so accept the whole block rather than listing
-         * each code and having to remember to extend it per button. */
-        if (button == BTN_LEFT && row <= WS_ACT_HIT_BASE &&
-            row > WS_ACT_HIT_BASE - WS_ACT_COUNT) {
-            wspop_action_activate(WS_ACT_HIT_BASE - row);
-            wspop_close();
-            render_request();
-            return;
-        }
         if (button == BTN_LEFT && row == -3) {
             blue_toggle();
             render_request();
@@ -17228,8 +17149,41 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         cpop_close();
     }
 
+    /* The wallpaper picker is drawn on top of the notification panel, so it
+     * gets first refusal on the click when both are open. */
+    if (popup_coords_safe(time) && g_wlp.open && on_flyout_surface()) {
+        if (button == BTN_LEFT && wlp_toggle_hit_test(g_pointer.x, g_pointer.y)) {
+            wlp_toggle_power();
+            return;
+        }
+        int idx = wlp_hit_test(g_pointer.x, g_pointer.y);
+        if (idx >= 0 && button == BTN_LEFT) {
+            wlp_set_wallpaper_user(g_wlp.entries[idx].path);
+            render_request();
+            return;
+        }
+        if (idx >= 0)
+            return;
+        double body_h = g_wlp.h - PPADDING;
+        if (g_pointer.x >= g_wlp.x && g_pointer.x < g_wlp.x + g_wlp.w &&
+            g_pointer.y >= g_wlp.y && g_pointer.y < g_wlp.y + body_h)
+            return;
+        /* Keep the picker up while the notification panel underneath handles
+         * the click -- its Wallpaper action toggles the picker back off. Only
+         * a click outside both panels dismisses it. */
+        if (!(g_npop.open && notifpop_hit_test(g_pointer.x, g_pointer.y))) {
+            wlp_close();
+            osk_resume();
+        }
+    }
+
     if (popup_coords_safe(time) && g_npop.open && on_flyout_surface()) {
         if (button == BTN_LEFT) {
+            int act = notifpop_action_hit_test(g_pointer.x, g_pointer.y);
+            if (act >= 0) {
+                notifpop_action_activate(act);
+                return;
+            }
             int ctrl = notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y);
             if (ctrl >= 0) {
                 static const char *mpris_methods[3] = {
@@ -17260,26 +17214,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         if (notifpop_hit_test(g_pointer.x, g_pointer.y))
             return;
         notifpop_close();
-    }
-
-    if (popup_coords_safe(time) && g_wlp.open && on_flyout_surface()) {
-        if (button == BTN_LEFT && wlp_toggle_hit_test(g_pointer.x, g_pointer.y)) {
-            wlp_toggle_power();
-            return;
-        }
-        int idx = wlp_hit_test(g_pointer.x, g_pointer.y);
-        if (idx >= 0 && button == BTN_LEFT) {
-            wlp_set_wallpaper_user(g_wlp.entries[idx].path);
-            render_request();
-            return;
-        }
-        if (idx >= 0)
-            return;
-        double body_h = g_wlp.h - PPADDING;
-        if (g_pointer.x >= g_wlp.x && g_pointer.x < g_wlp.x + g_wlp.w &&
-            g_pointer.y >= g_wlp.y && g_pointer.y < g_wlp.y + body_h)
-            return;
-        wlp_close();
     }
 
     if (popup_coords_safe(time) && g_ctx.open && on_menu_surface()) {
@@ -18017,18 +17951,18 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
         return;
     }
 
-    int over_notif = on_fly && popup_coords_safe(t) && g_npop.open &&
-                     notifpop_hit_test(g_pointer.x, g_pointer.y);
-    if (over_notif) {
-        notifpop_scroll(delta < 0 ? -30.0 : 30.0);
-        return;
-    }
-
     int over_wlp = on_fly && popup_coords_safe(t) && g_wlp.open &&
                    in_rect(g_pointer.x, g_pointer.y, g_wlp.x, g_wlp.y,
                            g_wlp.w, g_wlp.h - PPADDING);
     if (over_wlp) {
         wlp_scroll(delta < 0 ? -40.0 : 40.0);
+        return;
+    }
+
+    int over_notif = on_fly && popup_coords_safe(t) && g_npop.open &&
+                     notifpop_hit_test(g_pointer.x, g_pointer.y);
+    if (over_notif) {
+        notifpop_scroll(delta < 0 ? -30.0 : 30.0);
         return;
     }
 

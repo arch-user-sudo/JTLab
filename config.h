@@ -334,8 +334,10 @@
 /* Group popup (click on a taskbar app with multiple windows) */
 #define GROUP_POPUP_W   260
 
-/* Notification popup (bell click). Solid fixed height; the list scrolls
- * internally with a thin scrollbar when it overflows. */
+/* Notification popup (bell click). Runs from the bar up to the top of the
+ * screen; the notification list fills the space between the header and the
+ * bottom cards, scrolling internally when it overflows. NOTIF_VISIBLE_ROWS is
+ * still the shared popup body height used by the other panels. */
 #define NOTIF_POPUP_WIDTH   380
 #define NOTIF_VISIBLE_ROWS  4
 #define NOTIF_LIST_BOTTOM_PAD (MENU_PADDING - NOTIF_BOX_GAP / 2)
