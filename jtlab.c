@@ -7735,12 +7735,6 @@ notif_clear_text_w(void)
     return w;
 }
 
-static int
-notif_nowplay_visible(void)
-{
-    return g_sys.player_bus[0] != 0;
-}
-
 static double
 notif_nowplay_card_h(void)
 {
@@ -7756,7 +7750,7 @@ notifpop_recalc_layout(void)
     g_npop.x = px;
     g_npop.y = 0;
     g_npop.w = pw;
-    double nowplay_h = notif_nowplay_visible() ? (notif_nowplay_card_h() + NOTIF_BOX_GAP) : 0.0;
+    double nowplay_h = notif_nowplay_card_h() + NOTIF_BOX_GAP;
     g_npop.list_y = NOTIF_HEADER_H + 1 + 4 + nowplay_h;
     g_npop.list_h = NOTIF_VISIBLE_ROWS * NOTIF_ROW_H;
     g_npop.h = g_npop.list_y + g_npop.list_h + NOTIF_LIST_BOTTOM_PAD +
@@ -7780,15 +7774,6 @@ notifpop_recalc_layout(void)
     g_npop.clear_h = NOTIF_CLEAR_H;
     g_npop.clear_x = px + pw - MENU_PADDING - g_npop.clear_w;
     g_npop.clear_y = (NOTIF_HEADER_H - g_npop.clear_h) / 2.0;
-}
-
-static void
-notifpop_maybe_relayout(void)
-{
-    if (!g_npop.open) return;
-    notifpop_recalc_layout();
-    popup_size_changed();
-    render_request();
 }
 
 static void mpris_refresh(void);
@@ -7863,7 +7848,7 @@ notifpop_clear_hit_test(double px, double py)
 static int
 notifpop_nowplay_ctrl_hit_test(double px, double py)
 {
-    if (!g_npop.open || !notif_nowplay_visible()) return -1;
+    if (!g_npop.open) return -1;
     double card_x = g_npop.rows_x;
     double card_y = g_npop.y + NOTIF_HEADER_H + 4;
     double card_w = g_npop.rows_w;
@@ -11576,7 +11561,6 @@ mpris_fetch_meta(GObject *src, GAsyncResult *res, gpointer data)
     }
     g_variant_unref(props);
     g_variant_unref(reply);
-    notifpop_maybe_relayout();
     if (g_bar.menu_open) render_request();
 }
 
@@ -11603,7 +11587,6 @@ mpris_clear_player(void)
     g_sys.art_path[0] = 0;
     g_app.art_url[0] = 0;
     art_clear();
-    notifpop_maybe_relayout();
 }
 
 static void
@@ -11620,7 +11603,6 @@ mpris_set_player(const char *bus)
         "org.freedesktop.DBus.Properties", "PropertiesChanged",
         "/org/mpris/MediaPlayer2", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         mpris_props_cb, NULL, NULL);
-    notifpop_maybe_relayout();
     mpris_fetch();
 }
 
@@ -14174,8 +14156,8 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                         pw - 2 * MENU_PADDING, 1);
         cairo_fill(cr);
 
-        /* Now Playing section as its own card (hidden when nothing is playing) */
-        if (notif_nowplay_visible()) {
+        /* Now Playing section as its own card (always shown). */
+        {
             double card_x = g_npop.rows_x;
             double card_y = py + NOTIF_HEADER_H + 4;
             double card_w = g_npop.rows_w;

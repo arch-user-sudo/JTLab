@@ -21,7 +21,7 @@
 
 /* Colors: RRGGBB hex + separate alpha (0.0 - 1.0) */
 #define BG_HEX          0x030303
-#define BG_A            0.99
+#define BG_A            0.97
 
 #define FG_HEX          0xFFFFFF
 #define FG_A            1.0
