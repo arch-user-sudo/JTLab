@@ -167,9 +167,28 @@ struct pointer_state {
     int hover_wx;
     int hover_osk;
     int hover_show_desktop;
+    int mid_drag_idx;
+    int mid_drag_active;
+    int mid_drag_moved;
+    double mid_drag_start_x;
+    double mid_drag_start_y;
+    int bar_drag_idx;
+    int bar_drag_moved;
+    double bar_drag_start_x;
+    double bar_drag_start_y;
 };
 
-static struct pointer_state g_pointer = { .hover_tray = -1 };
+static struct pointer_state g_pointer = {
+    .hover_menu_idx = -1,
+    .hover_ctx_idx = -1,
+    .hover_mid_pinned_idx = -1,
+    .hover_pinned_idx = -1,
+    .hover_taskbar_idx = -1,
+    .hover_tray = -1,
+    .hover_ws = 0,
+    .mid_drag_idx = -1,
+    .bar_drag_idx = -1,
+};
 
 struct ctx_menu {
     int open;
@@ -4292,7 +4311,21 @@ mid_pinned_load(void)
 
     FILE *f = fopen(mid_pinned_config_path(), "r");
     if (!f) f = fopen(old_path, "r");
-    if (!f) return;
+    if (!f) {
+        /* No saved state: default to pinning all discovered apps. */
+        if (g_app.n_apps > 0) {
+            int *np = realloc(g_app.mid_pinned, (size_t)g_app.n_apps * sizeof(int));
+            if (np) {
+                g_app.mid_pinned = np;
+                g_app.mid_pinned_cap = g_app.n_apps;
+                g_app.n_mid_pinned = 0;
+                for (int i = 0; i < g_app.n_apps; i++)
+                    g_app.mid_pinned[g_app.n_mid_pinned++] = i;
+                mid_pinned_save();
+            }
+        }
+        return;
+    }
 
     char line[256];
     while (fgets(line, sizeof(line), f)) {
@@ -4756,7 +4789,8 @@ mid_pinned_max_scroll(void)
     double content_h = rows * cell + (rows > 0 ? (rows - 1) * gap : 0);
     double view_h = mh_body - 2 * pad;
     if (view_h < 1) view_h = 1;
-    int maxs = (int)ceil((content_h - view_h) / (cell + gap));
+    double maxs_d = ceil((content_h - view_h) / (cell + gap));
+    int maxs = (int)maxs_d;
     if (maxs < 0) maxs = 0;
     return maxs;
 }
@@ -4986,8 +5020,6 @@ menu_power_row_base(double mh_body)
     double top = menu_settings_row_base() + 2 * POWER_ROW_H + 8;
     return bottom > top ? bottom : top;
 }
-
-static void mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols);
 
 static int
 calc_menu_height(void)
@@ -7751,12 +7783,24 @@ notifpop_recalc_layout(void)
 }
 
 static void
+notifpop_maybe_relayout(void)
+{
+    if (!g_npop.open) return;
+    notifpop_recalc_layout();
+    popup_size_changed();
+    render_request();
+}
+
+static void mpris_refresh(void);
+
+static void
 notifpop_open(void)
 {
     g_npop.open = 1;
     for (int i = 0; i < g_n_notifs; i++)
         g_notifs[i].unread = 0;
     notif_store_save();
+    mpris_refresh();
     notifpop_recalc_layout();
     popup_size_changed();
 }
@@ -11532,6 +11576,7 @@ mpris_fetch_meta(GObject *src, GAsyncResult *res, gpointer data)
     }
     g_variant_unref(props);
     g_variant_unref(reply);
+    notifpop_maybe_relayout();
     if (g_bar.menu_open) render_request();
 }
 
@@ -11558,6 +11603,7 @@ mpris_clear_player(void)
     g_sys.art_path[0] = 0;
     g_app.art_url[0] = 0;
     art_clear();
+    notifpop_maybe_relayout();
 }
 
 static void
@@ -11574,6 +11620,7 @@ mpris_set_player(const char *bus)
         "org.freedesktop.DBus.Properties", "PropertiesChanged",
         "/org/mpris/MediaPlayer2", NULL, G_DBUS_SIGNAL_FLAGS_NONE,
         mpris_props_cb, NULL, NULL);
+    notifpop_maybe_relayout();
     mpris_fetch();
 }
 
@@ -11718,7 +11765,7 @@ sys_draw_text(cairo_t *cr, double x, double y, double w, double h,
     g_object_unref(pl);
 }
 
-static void
+__attribute__((unused)) static void
 sys_draw_bar(cairo_t *cr, double x, double y, double w, double pct,
              unsigned rgb)
 {
@@ -11776,7 +11823,7 @@ sys_draw_ctrl_glyph(cairo_t *cr, int idx, double cx, double cy)
     }
 }
 
-static void
+__attribute__((unused)) static void
 sys_draw(cairo_t *cr, double mx, double my, double mh_body, double apad)
 {
     (void)mh_body;
@@ -11882,13 +11929,15 @@ sys_tick(void)
         if (g_sni.dbus_conn)
             sys_init();
     }
-    if (!g_bar.menu_open) return;
 
-    sys_stats_refresh();
     if (now_ms() - g_sys.last_refresh_ms > 4000) {
         g_sys.last_refresh_ms = now_ms();
         mpris_refresh();
     }
+
+    if (!g_bar.menu_open) return;
+
+    sys_stats_refresh();
     int changed = 0;
     for (int i = 0; i < SYS_STAT_COUNT; i++) {
         int shown = (int)(g_sys.pct[i] + 0.5);
@@ -12025,8 +12074,6 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
     /* draw mid-pinned apps in the blank middle column (grid of grey blocks) */
     {
         double mid_x = mx + POWER_COL_W + MENU_WIDTH;
-        double mid_y = my + apad;
-        double mid_h = mh_body - MENU_PADDING - apad;
         double pad, cell, gap;
         int cols;
         mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
@@ -12158,7 +12205,8 @@ mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols)
     double p = 10;
     double c = 76.0;
     double g = 10.0;
-    int ncols = (int)fmax(1.0, floor((mid_w - 2 * p + g) / (c + g)));
+    double ncols_d = floor((mid_w - 2 * p + g) / (c + g));
+    int ncols = (int)ncols_d;
     if (ncols < 1) ncols = 1;
     /* Center the grid so left/right padding match. */
     double content_w = ncols * c + (ncols - 1) * g;
@@ -12196,6 +12244,111 @@ midpinned_hit_test(double px, double py)
             return i;
     }
     return -1;
+}
+
+static int
+midpinned_drop_index(double px, double py)
+{
+    double mx = MENU_MARGIN_L;
+    double mh_body = g_bar.menu_height - PPADDING;
+    if (mh_body <= 0) return -1;
+    double mid_x = mx + POWER_COL_W + MENU_WIDTH;
+    double pad, cell, gap;
+    int cols;
+    mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
+    double gx = mid_x + pad;
+    double top = pad;
+    double gy = top - round(g_bar.mid_anim_px);
+    double local_x = px - gx;
+    double local_y = py - gy;
+    double col_d = floor((local_x + gap / 2.0) / (cell + gap));
+    double row_d = floor((local_y + gap / 2.0) / (cell + gap));
+    int col = (int)col_d;
+    int row = (int)row_d;
+    if (col < 0) col = 0;
+    if (col >= cols) col = cols - 1;
+    if (row < 0) row = 0;
+    int idx = row * cols + col;
+    if (idx < 0) idx = 0;
+    if (idx > g_app.n_mid_pinned - 1) idx = g_app.n_mid_pinned - 1;
+    return idx;
+}
+
+static void
+mid_pinned_move(int from, int to)
+{
+    if (from < 0 || from >= g_app.n_mid_pinned) return;
+    if (to < 0) to = 0;
+    if (to >= g_app.n_mid_pinned) to = g_app.n_mid_pinned - 1;
+    if (from == to) return;
+    int v = g_app.mid_pinned[from];
+    if (to > from) {
+        memmove(&g_app.mid_pinned[from], &g_app.mid_pinned[from + 1],
+                (size_t)(to - from) * sizeof(int));
+    } else {
+        memmove(&g_app.mid_pinned[to + 1], &g_app.mid_pinned[to],
+                (size_t)(from - to) * sizeof(int));
+    }
+    g_app.mid_pinned[to] = v;
+    mid_pinned_save();
+}
+
+static void
+mid_drag_reset(void)
+{
+    g_pointer.mid_drag_idx = -1;
+    g_pointer.mid_drag_active = 0;
+    g_pointer.mid_drag_moved = 0;
+    g_pointer.mid_drag_start_x = 0;
+    g_pointer.mid_drag_start_y = 0;
+}
+
+static void
+pinned_move(int from, int to)
+{
+    if (from < 0 || from >= g_app.n_pinned) return;
+    if (to < 0) to = 0;
+    if (to >= g_app.n_pinned) to = g_app.n_pinned - 1;
+    if (from == to) return;
+    int v = g_app.pinned[from];
+    if (to > from) {
+        memmove(&g_app.pinned[from], &g_app.pinned[from + 1],
+                (size_t)(to - from) * sizeof(int));
+    } else {
+        memmove(&g_app.pinned[to + 1], &g_app.pinned[to],
+                (size_t)(from - to) * sizeof(int));
+    }
+    g_app.pinned[to] = v;
+    pinned_save();
+    pinned_recalc_layout();
+    toplevel_recalc_layout();
+}
+
+static int
+pinned_drop_index(double px)
+{
+    int n = g_box.n_pl;
+    if (n <= 0) return -1;
+    int best = 0;
+    double best_d = 1e18;
+    for (int i = 0; i < n; i++) {
+        double mid = g_box.pl[i].x + g_box.pl[i].w / 2.0;
+        double d = fabs(px - mid);
+        if (d < best_d) {
+            best_d = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
+static void
+bar_drag_reset(void)
+{
+    g_pointer.bar_drag_idx = -1;
+    g_pointer.bar_drag_moved = 0;
+    g_pointer.bar_drag_start_x = 0;
+    g_pointer.bar_drag_start_y = 0;
 }
 
 static int
@@ -14125,15 +14278,6 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double cx = 0;
         const char *tip = bar_app_tip_label(&cx);
         int tip_h = bar_app_tip_popup_h();
-        int base = (g_gpopup.open ? g_gpopup.h : 0) +
-                   (g_cpop.open ? (int)g_cpop.h : 0) +
-                   (g_volpop.open ? volpop_height() : 0) +
-                   (g_tm.open ? g_tm.height : 0) +
-                   (g_wspop.open ? wspop_height() : 0) +
-                   (g_npop.open ? notif_height() : 0) +
-                   (g_calpop.open ? calpop_height() : 0) +
-                   (g_wlp.open ? wlp_height() : 0) +
-                   (g_wxpop.open ? wxpop_height() : 0);
         if (tip && *tip && tip_h > 0) {
             double anim_t = 1.0;
             if (g_bar_app_tip.show_us > 0) {
@@ -14153,7 +14297,8 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             double bw = tw + pad_x * 2;
             double bh = th + pad_y * 2;
             double bx = cx - bw / 2.0;
-            double by = (double)bar_y_offset() - 5 - bh + (1.0 - ease) * 4.0; /* 5px above bar */
+            int by_off = bar_y_offset();
+            double by = by_off - 5.0 - bh + (1.0 - ease) * 4.0; /* 5px above bar */
             if (bx < PPADDING) bx = PPADDING;
             if (bx + bw > g_bar.width - PPADDING) bx = g_bar.width - PPADDING - bw;
             cairo_new_path(cr);
@@ -14758,7 +14903,6 @@ static const struct xdg_surface_listener menu_xdg_surface_listener = {
 };
 
 static void hover_delay_clear(struct hover_delay *d);
-static void hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms);
 
 static void
 menu_hover_reset(void)
@@ -15900,6 +16044,7 @@ menu_close(struct bar *b)
     osk_menu_layout_changed();
     menu_scroll_anim_cancel();
     mid_pinned_scroll_anim_cancel();
+    mid_drag_reset();
     menu_hover_reset();
     ctx_close();
     menu_search_clear();
@@ -16590,7 +16735,10 @@ menu_hover_refresh(int on_menu)
     int old_ctrl = g_sys.ctrl_hover;
     if (g_bar.menu_open && !g_ctx.open) {
         g_pointer.hover_menu_idx = on_menu ? menu_hit_test(g_pointer.x, g_pointer.y) : -1;
-        g_pointer.hover_mid_pinned_idx = on_menu ? midpinned_hit_test(g_pointer.x, g_pointer.y) : -1;
+        if (g_pointer.mid_drag_idx >= 0)
+            g_pointer.hover_mid_pinned_idx = g_pointer.mid_drag_idx;
+        else
+            g_pointer.hover_mid_pinned_idx = on_menu ? midpinned_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_pmenu.hover = on_menu ? menu_power_hit_test(g_pointer.x, g_pointer.y) : -1;
         hover_delay_set(&g_pmenu.tip, g_pmenu.hover, HOVER_TIP_DELAY_MS);
         g_sys.ctrl_hover = on_menu ? sys_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
@@ -16640,6 +16788,8 @@ bar_hover_refresh(int on_bar, int on_fly)
     }
     for (size_t i = 0; i < sizeof(bar_tbl) / sizeof(bar_tbl[0]); i++) {
         int v = on_bar ? bar_tbl[i].hit(g_pointer.x, g_pointer.y) : bar_tbl[i].def;
+        if (bar_tbl[i].field == &g_pointer.hover_pinned_idx && g_pointer.bar_drag_idx >= 0)
+            v = g_pointer.bar_drag_idx;
         if (*bar_tbl[i].field != v) {
             *bar_tbl[i].field = v;
             changed = 1;
@@ -16775,6 +16925,8 @@ pointer_handle_leave(void *data, struct wl_pointer *pointer,
     (void)data; (void)pointer; (void)serial;
     if (surface != g_pointer.enter_surface) return;
     g_pointer.enter_surface = NULL;
+    mid_drag_reset();
+    bar_drag_reset();
     hover_clear_all();
     render_request();
 }
@@ -16788,6 +16940,42 @@ pointer_handle_motion(void *data, struct wl_pointer *pointer,
     g_pointer.x = wl_fixed_to_double(sx);
     g_pointer.y = wl_fixed_to_double(sy);
     if (shot_handle_motion()) return;
+
+    /* Drag-reorder for menu pinned panel icons. */
+    if (g_pointer.mid_drag_idx >= 0 && g_bar.menu_open && !g_ctx.open &&
+        on_menu_surface()) {
+        double dx = g_pointer.x - g_pointer.mid_drag_start_x;
+        double dy = g_pointer.y - g_pointer.mid_drag_start_y;
+        if (!g_pointer.mid_drag_moved && (fabs(dx) > 4.0 || fabs(dy) > 4.0))
+            g_pointer.mid_drag_moved = 1;
+        if (g_pointer.mid_drag_moved) {
+            int to = midpinned_drop_index(g_pointer.x, g_pointer.y);
+            if (to >= 0 && to != g_pointer.mid_drag_idx) {
+                mid_pinned_move(g_pointer.mid_drag_idx, to);
+                g_pointer.mid_drag_idx = to;
+                g_pointer.hover_mid_pinned_idx = to;
+                render_request();
+            }
+        }
+    }
+
+    /* Drag-reorder for bar pinned apps. */
+    if (g_pointer.bar_drag_idx >= 0 && on_bar_surface()) {
+        double dx = g_pointer.x - g_pointer.bar_drag_start_x;
+        double dy = g_pointer.y - g_pointer.bar_drag_start_y;
+        if (!g_pointer.bar_drag_moved && (fabs(dx) > 4.0 || fabs(dy) > 4.0))
+            g_pointer.bar_drag_moved = 1;
+        if (g_pointer.bar_drag_moved) {
+            int to = pinned_drop_index(g_pointer.x);
+            if (to >= 0 && to != g_pointer.bar_drag_idx && to < g_box.n_pl) {
+                pinned_move(g_pointer.bar_drag_idx, to);
+                g_pointer.bar_drag_idx = to;
+                g_pointer.hover_pinned_idx = to;
+                render_request();
+            }
+        }
+    }
+
     pointer_refresh_hover();
 }
 
@@ -16812,6 +17000,64 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 g_wspop.blue_dragging = 0;
                 blue_save();
                 render_request();
+            }
+            if (g_pointer.mid_drag_idx >= 0) {
+                int was_moved = g_pointer.mid_drag_moved;
+                int idx = g_pointer.mid_drag_idx;
+                mid_drag_reset();
+                if (was_moved) {
+                    render_request();
+                } else if (popup_coords_safe(time) && g_bar.menu_open && !g_ctx.open &&
+                           on_menu_surface()) {
+                    int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
+                    if (midi == idx && midi >= 0 && midi < g_app.n_mid_pinned) {
+                        int app_idx = g_app.mid_pinned[midi];
+                        if (app_idx >= 0 && app_idx < g_app.n_apps) {
+                            run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                            menu_close(&g_bar);
+                        }
+                    } else {
+                        render_request();
+                    }
+                } else {
+                    render_request();
+                }
+                return;
+            }
+            if (g_pointer.bar_drag_idx >= 0) {
+                int was_moved = g_pointer.bar_drag_moved;
+                int idx = g_pointer.bar_drag_idx;
+                bar_drag_reset();
+                if (was_moved) {
+                    render_request();
+                    return;
+                }
+                if (on_bar_surface()) {
+                    int pidx = pinned_hit_test(g_pointer.x, g_pointer.y);
+                    if (pidx == idx && pidx >= 0 && pidx < g_app.n_pinned) {
+                        int app_idx = g_app.pinned[pidx];
+                        const struct app_entry *a = &g_app.apps[app_idx];
+                        int wins[MAX_WINDOWS_PER_GROUP];
+                        int count = windows_of_app(a, wins, MAX_WINDOWS_PER_GROUP);
+                        if (count > 1) {
+                            if (g_bar.menu_open) menu_close(&g_bar);
+                            if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
+                                gpopup_close();
+                            } else {
+                                gpopup_open_pinned(pidx, g_box.pl[pidx].x);
+                            }
+                        } else {
+                            if (g_bar.menu_open) menu_close(&g_bar);
+                            if (count == 1)
+                                zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
+                            else
+                                run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                        }
+                        return;
+                    }
+                }
+                render_request();
+                return;
             }
         }
         return;
@@ -17001,10 +17247,19 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
     }
 
     if (popup_coords_safe(time) && g_npop.open && on_flyout_surface()) {
-        if (button == BTN_LEFT &&
-            notifpop_clear_hit_test(g_pointer.x, g_pointer.y)) {
-            notif_clear_all();
-            return;
+        if (button == BTN_LEFT) {
+            int ctrl = notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y);
+            if (ctrl >= 0) {
+                static const char *mpris_methods[3] = {
+                    "Previous", "PlayPause", "Next",
+                };
+                mpris_control(mpris_methods[ctrl]);
+                return;
+            }
+            if (notifpop_clear_hit_test(g_pointer.x, g_pointer.y)) {
+                notif_clear_all();
+                return;
+            }
         }
         int row = notifpop_row_hit_test(g_pointer.x, g_pointer.y);
         if (row >= 0) {
@@ -17125,11 +17380,13 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             }
             int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
             if (midi >= 0 && midi < g_app.n_mid_pinned) {
-                int app_idx = g_app.mid_pinned[midi];
-                if (app_idx >= 0 && app_idx < g_app.n_apps) {
-                    run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
-                    menu_close(&g_bar);
-                }
+                g_pointer.mid_drag_idx = midi;
+                g_pointer.mid_drag_active = 1;
+                g_pointer.mid_drag_moved = 0;
+                g_pointer.mid_drag_start_x = g_pointer.x;
+                g_pointer.mid_drag_start_y = g_pointer.y;
+                g_pointer.hover_mid_pinned_idx = midi;
+                render_request();
                 return;
             }
             int idx = menu_hit_test(g_pointer.x, g_pointer.y);
@@ -17151,24 +17408,12 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
     if (button == BTN_LEFT && on_bar_surface()) {
         int idx = pinned_hit_test(g_pointer.x, g_pointer.y);
         if (idx >= 0) {
-            int app_idx = g_app.pinned[idx];
-            const struct app_entry *a = &g_app.apps[app_idx];
-            int wins[MAX_WINDOWS_PER_GROUP];
-            int count = windows_of_app(a, wins, MAX_WINDOWS_PER_GROUP);
-            if (count > 1) {
-                if (g_bar.menu_open) menu_close(&g_bar);
-                if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
-                    gpopup_close();
-                } else {
-                    gpopup_open_pinned(idx, g_box.pl[idx].x);
-                }
-                return;
-            }
-            if (g_bar.menu_open) menu_close(&g_bar);
-            if (count == 1)
-                zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
-            else
-                run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+            g_pointer.bar_drag_idx = idx;
+            g_pointer.bar_drag_moved = 0;
+            g_pointer.bar_drag_start_x = g_pointer.x;
+            g_pointer.bar_drag_start_y = g_pointer.y;
+            g_pointer.hover_pinned_idx = idx;
+            render_request();
             return;
         }
     }
