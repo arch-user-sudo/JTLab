@@ -2846,7 +2846,8 @@ struct transition {
     int active;             /* a transition is in progress */
     int closing;            /* running toward hidden */
     int pending_open;       /* a freshly created surface should ease in */
-    double y, y_target;     /* vertical offset, logical px */
+    int horizontal;         /* ease along x instead of y */
+    double y, y_target;     /* offset, logical px (x when horizontal) */
     double alpha, alpha_target;
     double start_y;         /* values when the current run began */
     double start_alpha;
@@ -2940,6 +2941,7 @@ transition_cancel(struct transition *t)
     t->active = 0;
     t->closing = 0;
     t->pending_open = 0;
+    t->horizontal = 0;
     t->y = 0.0;
     t->alpha = 1.0;
     t->done = NULL;
@@ -2954,6 +2956,7 @@ transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
     t->done = NULL;
     t->closing = 0;
     t->pending_open = 0;
+    t->horizontal = 0;
     t->active = 1;
     t->y = dist;
     t->alpha = 0.0;
@@ -2995,6 +2998,7 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->done = done;
     t->closing = 1;
     t->pending_open = 0;
+    t->horizontal = 0;
     t->active = 1;
     t->y = 0.0;
     t->alpha = 1.0;
@@ -3018,7 +3022,10 @@ transition_begin_frame(cairo_t *cr, struct transition *t)
     if (!t->active && fabs(t->y) < 1e-9 && t->alpha >= 1.0)
         return 0;
     cairo_push_group(cr);
-    cairo_translate(cr, 0, t->y);
+    if (t->horizontal)
+        cairo_translate(cr, t->y, 0);
+    else
+        cairo_translate(cr, 0, t->y);
     return 1;
 }
 
@@ -3039,7 +3046,9 @@ transition_draw_snapshot(cairo_t *cr, struct transition *t)
     transition_advance(t);
     cairo_save(cr);
     cairo_scale(cr, 1.0 / scale, 1.0 / scale);
-    cairo_set_source_surface(cr, t->snapshot, 0, t->y * scale);
+    cairo_set_source_surface(cr, t->snapshot,
+                             t->horizontal ? t->y * scale : 0,
+                             t->horizontal ? 0 : t->y * scale);
     cairo_paint_with_alpha(cr, t->alpha);
     cairo_restore(cr);
     return 1;
@@ -6563,15 +6572,26 @@ struct ws_popup {
     int open;
     double x, y, w, h;
     int hover_row;
-    /* Night light (blue filter) */
-    int blue_on;
-    int blue_pct;       /* 0-100 filter intensity */
-    int blue_dragging;
-    double blue_toggle_x, blue_toggle_y;
-    double blue_sx, blue_sxmax, blue_sy;   /* slider track geometry */
 };
 
 static struct ws_popup g_wspop = { 0 };
+
+/* Night light controls live in the notification panel's quick-actions card.
+ * The state is kept here so the gamma and persistence paths stay independent
+ * of whichever popup happens to be open. */
+struct night_light {
+    int on;
+    int pct;            /* 0-100 filter intensity */
+    int dragging;
+    int visible;        /* laid out and interactive */
+    /* Geometry of the block inside the quick-actions card, computed by
+     * notifpop_recalc_layout() so drawing and hit-testing cannot drift. */
+    double box_x, box_y, box_w, box_h;
+    double toggle_x, toggle_y;
+    double sx, sxmax, sy;   /* slider track geometry */
+};
+
+static struct night_light g_nl = { 0 };
 
 static int
 wspop_rows(void)
@@ -6584,9 +6604,7 @@ wspop_width(void)
 {
     int n = wspop_rows();
     double ws_w = MENU_PADDING * 2 + n * WS_BTN_SIZE + (n - 1) * WS_BTN_GAP;
-    double blue_w = MENU_PADDING * 2 + 8 + 64 + 16 + 46 +
-                    BLUE_TOGGLE_W + BLUE_TOGGLE_RPAD;
-    return ws_w > blue_w ? ws_w : blue_w;
+    return ws_w > POPUP_PANEL_MIN_W ? ws_w : POPUP_PANEL_MIN_W;
 }
 
 /* The bar's top-row popups (workspaces, volume, weather, calendar) all share
@@ -6604,7 +6622,7 @@ popup_panel_width(void)
 static double
 wspop_body_h(void)
 {
-    return MENU_PADDING + BLUE_BOX_H + MENU_PADDING + WS_BTN_SIZE + MENU_PADDING;
+    return MENU_PADDING + WS_BTN_SIZE + MENU_PADDING;
 }
 
 static int
@@ -6615,15 +6633,9 @@ wspop_height(void)
 
 /* Row tops, all derived so drawing and hit-testing cannot drift apart. */
 static double
-wspop_blue_y(void)
-{
-    return g_wspop.y + MENU_PADDING;
-}
-
-static double
 wspop_ws_y(void)
 {
-    return wspop_blue_y() + BLUE_BOX_H + MENU_PADDING;
+    return g_wspop.y + MENU_PADDING;
 }
 
 static void
@@ -6639,20 +6651,6 @@ wspop_open(void)
     g_wspop.w = pw;
     g_wspop.h = wspop_body_h();
 
-    /* Night light block geometry */
-    double bl_y = wspop_blue_y();
-    double box_right = g_wspop.x + pw - MENU_PADDING;
-
-    g_wspop.blue_toggle_x = box_right - BLUE_TOGGLE_RPAD - BLUE_TOGGLE_W;
-    g_wspop.blue_toggle_y = bl_y + (BLUE_HEADER_H - BLUE_TOGGLE_H) / 2.0;
-
-    g_wspop.blue_sy = bl_y + BLUE_HEADER_H + BLUE_SLIDER_TOP +
-                      BLUE_SLIDER_H / 2.0;
-    g_wspop.blue_sx = g_wspop.x + MENU_PADDING + 8.0;
-    g_wspop.blue_sxmax = box_right - 8.0 - 46.0;
-    if (g_wspop.blue_sxmax < g_wspop.blue_sx)
-        g_wspop.blue_sxmax = g_wspop.blue_sx;
-
     popup_size_changed();
 }
 
@@ -6662,7 +6660,6 @@ wspop_close(void)
     if (!g_wspop.open) return;
     g_wspop.open = 0;
     g_wspop.hover_row = -1;
-    g_wspop.blue_dragging = 0;
     popup_size_changed();
 }
 
@@ -6670,16 +6667,6 @@ static int
 wspop_hit_test(double px, double py)
 {
     if (!g_wspop.open) return -1;
-
-    /* Night light toggle (returned as -3) */
-    if (in_rect(px, py, g_wspop.blue_toggle_x, g_wspop.blue_toggle_y,
-                BLUE_TOGGLE_W, BLUE_TOGGLE_H))
-        return -3;
-
-    /* Night light header box (returned as -4; slider drag handled separately) */
-    double bl_y = wspop_blue_y();
-    if (in_rect(px, py, g_wspop.x, bl_y, g_wspop.w, BLUE_BOX_H))
-        return -4;
 
     /* Workspace button row */
     double btn_y = wspop_ws_y();
@@ -6703,7 +6690,7 @@ static void gamma_apply_all(int temp);
 static int
 blue_cur_temp(void)
 {
-    int pct = g_wspop.blue_pct;
+    int pct = g_nl.pct;
     if (pct < 0) pct = 0;
     if (pct > 100) pct = 100;
     return BLUE_TEMP_OFF - (pct * (BLUE_TEMP_OFF - BLUE_TEMP_MIN)) / 100;
@@ -6724,7 +6711,7 @@ blue_apply(void)
 {
     /* A temperature of 0 means "off": every output gets an identity ramp so
      * the screen is exactly unfiltered. */
-    gamma_apply_all(g_wspop.blue_on ? blue_cur_temp() : 0);
+    gamma_apply_all(g_nl.on ? blue_cur_temp() : 0);
 }
 
 static void
@@ -6732,7 +6719,7 @@ blue_save(void)
 {
     const char *sp = blue_state_path();
     FILE *f = fopen(sp, "w");
-    if (f) { fprintf(f, "%d\n%d\n", g_wspop.blue_on, g_wspop.blue_pct); fclose(f); }
+    if (f) { fprintf(f, "%d\n%d\n", g_nl.on, g_nl.pct); fclose(f); }
 }
 
 static void
@@ -6740,21 +6727,21 @@ blue_load(void)
 {
     FILE *f = fopen(blue_state_path(), "r");
     if (!f) return;
-    if (fscanf(f, "%d %d", &g_wspop.blue_on, &g_wspop.blue_pct) != 2) {
-        g_wspop.blue_on = 0;
-        g_wspop.blue_pct = 0;
+    if (fscanf(f, "%d %d", &g_nl.on, &g_nl.pct) != 2) {
+        g_nl.on = 0;
+        g_nl.pct = 0;
     }
     fclose(f);
-    if (g_wspop.blue_pct < 0) g_wspop.blue_pct = 0;
-    if (g_wspop.blue_pct > 100) g_wspop.blue_pct = 100;
-    if (g_wspop.blue_on)
+    if (g_nl.pct < 0) g_nl.pct = 0;
+    if (g_nl.pct > 100) g_nl.pct = 100;
+    if (g_nl.on)
         blue_apply();
 }
 
 static void
 blue_toggle(void)
 {
-    g_wspop.blue_on = !g_wspop.blue_on;
+    g_nl.on = !g_nl.on;
     blue_apply();
     blue_save();
 }
@@ -6765,15 +6752,15 @@ blue_toggle(void)
 static void
 blue_set_from_x(double px)
 {
-    double range = g_wspop.blue_sxmax - g_wspop.blue_sx;
+    double range = g_nl.sxmax - g_nl.sx;
     if (range <= 0) return;
-    double f = (px - g_wspop.blue_sx) / range;
+    double f = (px - g_nl.sx) / range;
     if (f < 0) f = 0;
     if (f > 1) f = 1;
     int np = (int)lround(f * 100.0);
-    if (np == g_wspop.blue_pct) return;
-    g_wspop.blue_pct = np;
-    if (g_wspop.blue_on)
+    if (np == g_nl.pct) return;
+    g_nl.pct = np;
+    if (g_nl.on)
         blue_apply();
     render_request();
 }
@@ -6781,12 +6768,12 @@ blue_set_from_x(double px)
 static void
 blue_scroll(int d)
 {
-    int np = g_wspop.blue_pct + d;
+    int np = g_nl.pct + d;
     if (np < 0) np = 0;
     if (np > 100) np = 100;
-    if (np == g_wspop.blue_pct) return;
-    g_wspop.blue_pct = np;
-    if (g_wspop.blue_on)
+    if (np == g_nl.pct) return;
+    g_nl.pct = np;
+    if (g_nl.on)
         blue_apply();
     blue_save();
     render_request();
@@ -6795,10 +6782,10 @@ blue_scroll(int d)
 static int
 blue_slider_hit_test(double px, double py)
 {
-    if (!g_wspop.open) return 0;
-    if (px < g_wspop.blue_sx || px > g_wspop.blue_sxmax) return 0;
+    if (!g_nl.visible) return 0;
+    if (px < g_nl.sx || px > g_nl.sxmax) return 0;
     double reach = BLUE_SLIDER_H / 2.0 + 8;
-    return py >= g_wspop.blue_sy - reach && py <= g_wspop.blue_sy + reach;
+    return py >= g_nl.sy - reach && py <= g_nl.sy + reach;
 }
 
 /* ---------------------------------------------------------------------------
@@ -6986,7 +6973,7 @@ output_gamma_size(void *data, struct zwlr_gamma_control_v1 *gc, uint32_t size)
     o->gamma_size = size;
     /* The event lands right after the control object is created; (re)apply the
      * current filter now that a ramp size is known. */
-    if (g_wspop.blue_on)
+    if (g_nl.on)
         gamma_apply_output(o, blue_cur_temp());
 }
 
@@ -7399,6 +7386,8 @@ struct notif_popup {
     int hover_clear;
     int hover_ctrl;
     int hover_action;
+    int hover_night;
+    int hover_night_toggle;
 };
 
 static struct notif_popup g_npop = { 0 };
@@ -7621,11 +7610,15 @@ notif_nowplay_card_h(void)
 
 #define NOTIF_ACTIONS_COUNT 3
 #define NOTIF_ACTION_H 48.0
+#define NOTIF_NL_GAP 8.0
 
 static double
 notif_actions_card_h(void)
 {
-    return 8 + NOTIF_ACTION_H + 8;
+    /* Night light block on top, then the Speedtest / Wallpaper / Screenshot
+     * buttons, with the card's inner padding around the whole stack. */
+    return NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP +
+           NOTIF_ACTION_H + NOTIF_BOX_PAD;
 }
 
 /* Height of everything pinned below the notification list: the Now Playing
@@ -7708,10 +7701,63 @@ notifpop_recalc_layout(void)
     g_npop.clear_h = NOTIF_CLEAR_H;
     g_npop.clear_x = px + pw - MENU_PADDING - g_npop.clear_w;
     g_npop.clear_y = (NOTIF_HEADER_H - g_npop.clear_h) / 2.0;
+
+    /* Night light control sits at the top of the quick-actions card, above the
+     * Speedtest / Wallpaper / Screenshot buttons. The card is pinned below the
+     * Now Playing card, so its top is derived from the list height. */
+    double card_y = g_npop.y + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP +
+                    notif_nowplay_card_h() + NOTIF_BOX_GAP;
+    g_nl.box_x = g_npop.rows_x + NOTIF_BOX_PAD;
+    g_nl.box_y = card_y + NOTIF_BOX_PAD;
+    g_nl.box_w = g_npop.rows_w - 2 * NOTIF_BOX_PAD;
+    g_nl.box_h = BLUE_BOX_H;
+
+    double box_right = g_nl.box_x + g_nl.box_w;
+    g_nl.toggle_x = box_right - BLUE_TOGGLE_RPAD - BLUE_TOGGLE_W;
+    g_nl.toggle_y = g_nl.box_y + (BLUE_HEADER_H - BLUE_TOGGLE_H) / 2.0;
+    g_nl.sy = g_nl.box_y + BLUE_HEADER_H + BLUE_SLIDER_TOP +
+              BLUE_SLIDER_H / 2.0;
+    g_nl.sx = g_nl.box_x + 8.0;
+    g_nl.sxmax = box_right - 8.0 - 46.0;
+    if (g_nl.sxmax < g_nl.sx) g_nl.sxmax = g_nl.sx;
+    g_nl.visible = 1;
 }
 
 static void mpris_refresh(void);
 static void wlp_reposition(void);
+
+/* The notification panel reads as a tall side sheet, so it slides in from the
+ * right edge of the screen instead of using the shared vertical ease that the
+ * short flyouts use. This transition owns only the panel's horizontal offset;
+ * the strip itself is drawn at rest while the panel travels. */
+static struct transition g_npop_trans;
+static int g_npop_slide_pending;
+static int g_fly_close_horizontal;
+
+static void
+notif_slide_start(void)
+{
+    if (!g_npop.open) return;
+    /* Start with the panel's left edge at the right edge of the output so the
+     * whole sheet enters from off-screen rather than growing at its final
+     * position. */
+    double dist = g_bar.width - g_npop.x;
+    if (dist < 1.0) dist = g_npop.w;
+    transition_begin_open(&g_npop_trans, dist, &g_bar.fly_needs_render);
+    g_npop_trans.horizontal = 1;
+    g_bar.fly_needs_render = 1;
+}
+
+static void
+notif_slide_kick(void)
+{
+    if (!g_npop.open) return;
+    /* If the strip is waiting for a configure (it had to resize), the slide
+     * starts from that handler once the surface is ready. */
+    if (g_fly_trans.pending_open) return;
+    g_npop_slide_pending = 0;
+    notif_slide_start();
+}
 
 static void
 notifpop_open(void)
@@ -7723,7 +7769,9 @@ notifpop_open(void)
     mpris_refresh();
     notifpop_recalc_layout();
     wlp_reposition();
+    g_npop_slide_pending = 1;
     popup_size_changed();
+    notif_slide_kick();
 }
 
 static struct scroll_anim notif_anim;
@@ -7734,14 +7782,24 @@ notifpop_close(void)
     if (!g_npop.open) return;
     scroll_anim_cancel(&notif_anim);
     g_npop.scroll = g_npop.target_scroll;
+    g_npop_slide_pending = 0;
+    transition_cancel(&g_npop_trans);
     g_npop.open = 0;
+    g_nl.visible = 0;
+    g_nl.dragging = 0;
     g_npop.hover_row = -1;
     g_npop.hover_trash = 0;
     g_npop.hover_clear = 0;
     g_npop.hover_ctrl = -1;
     g_npop.hover_action = -1;
+    g_npop.hover_night = 0;
+    g_npop.hover_night_toggle = 0;
     wlp_reposition();
+    /* Let flyout_update_size know the sheet leaving the strip is the
+     * notification panel, so it eases back out to the right. */
+    g_fly_close_horizontal = 1;
     popup_size_changed();
+    g_fly_close_horizontal = 0;
 }
 
 static int
@@ -7792,6 +7850,21 @@ static int focus_app_window(const char *app_id);
 static void launch_or_focus_app(const char *app_id, const char *cmd, int64_t *launched_at_ms);
 
 static int
+notifpop_night_toggle_hit_test(double px, double py)
+{
+    if (!g_npop.open) return 0;
+    return in_rect(px, py, g_nl.toggle_x, g_nl.toggle_y,
+                   BLUE_TOGGLE_W, BLUE_TOGGLE_H);
+}
+
+static int
+notifpop_night_area_hit_test(double px, double py)
+{
+    if (!g_npop.open) return 0;
+    return in_rect(px, py, g_nl.box_x, g_nl.box_y, g_nl.box_w, g_nl.box_h);
+}
+
+static int
 notifpop_action_hit_test(double px, double py)
 {
     if (!g_npop.open) return -1;
@@ -7801,7 +7874,7 @@ notifpop_action_hit_test(double px, double py)
     double card_w = g_npop.rows_w;
     double gap = 8.0;
     double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
-    double y0 = card_y + 8;
+    double y0 = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP;
     for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
         double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
         if (in_rect(px, py, bx, y0, btn_w, NOTIF_ACTION_H))
@@ -8039,6 +8112,8 @@ notifpop_hover_refresh(int on_bar)
     int old_clear = g_npop.hover_clear;
     int old_ctrl = g_npop.hover_ctrl;
     int old_action = g_npop.hover_action;
+    int old_night = g_npop.hover_night;
+    int old_night_toggle = g_npop.hover_night_toggle;
     if (g_npop.open) {
         g_npop.hover_action = on_bar ? notifpop_action_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_ctrl = on_bar ? notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
@@ -8048,16 +8123,24 @@ notifpop_hover_refresh(int on_bar)
             ? notifpop_trash_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_clear = on_bar
             ? notifpop_clear_hit_test(g_pointer.x, g_pointer.y) : 0;
+        g_npop.hover_night = on_bar
+            ? notifpop_night_area_hit_test(g_pointer.x, g_pointer.y) : 0;
+        g_npop.hover_night_toggle = on_bar
+            ? notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
     } else {
         g_npop.hover_row = -1;
         g_npop.hover_trash = 0;
         g_npop.hover_clear = 0;
         g_npop.hover_ctrl = -1;
         g_npop.hover_action = -1;
+        g_npop.hover_night = 0;
+        g_npop.hover_night_toggle = 0;
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
            old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl ||
-           old_action != g_npop.hover_action;
+           old_action != g_npop.hover_action ||
+           old_night != g_npop.hover_night ||
+           old_night_toggle != g_npop.hover_night_toggle;
 }
 
 static PangoFontDescription *
@@ -13186,6 +13269,80 @@ draw_osk_icon(cairo_t *cr, double x, double y, double sz, int active)
     cairo_stroke(cr);
 }
 
+/* Night light control drawn at the top of the notification quick-actions card.
+ * g_nl carries the layout so the same box geometry drives drawing and hit
+ * testing; the hover flags live on the notification popup. */
+static void
+night_light_draw(cairo_t *cr)
+{
+    double box_x = g_nl.box_x;
+    double box_y = g_nl.box_y;
+    double box_w = g_nl.box_w;
+    double box_h = g_nl.box_h;
+    double hc = box_y + BLUE_HEADER_H / 2.0;
+    int bl_hover = g_npop.hover_night;
+    int ton = g_nl.on;
+
+    if (bl_hover) {
+        draw_hover_row(cr, box_x, box_y, box_w, box_h,
+                       WS_WP_BTN_R, MENU_HOVER_A);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.20);
+    } else {
+        cairo_new_path(cr);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
+        rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.10);
+    }
+    cairo_set_line_width(cr, 1.0);
+    cairo_new_path(cr);
+    rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
+    cairo_stroke(cr);
+
+    /* Moon icon (crescent) */
+    double mr = WS_WP_ICON / 2.0;
+    double mx = box_x + 10 + mr;
+    cairo_set_source_rgba(cr, COLOR(FG_HEX), ton ? 0.95 : 0.6);
+    cairo_new_path(cr);
+    cairo_arc(cr, mx, hc, mr, 0, 2 * M_PI);
+    cairo_fill(cr);
+    if (bl_hover)
+        cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
+    else
+        cairo_set_source_rgba(cr, COLOR(BG_HEX), BG_A);
+    cairo_new_path(cr);
+    cairo_arc(cr, mx + mr * 0.45, hc - mr * 0.15, mr * 0.72, 0, 2 * M_PI);
+    cairo_fill(cr);
+
+    /* Header label */
+    double label_x = box_x + 10 + 2 * mr + 8;
+    double label_w = g_nl.toggle_x - 8 - label_x;
+    if (label_w < 0) label_w = 0;
+    sys_draw_text(cr, label_x, box_y, label_w, BLUE_HEADER_H,
+                  "Night light", FONT_SIZE,
+                  COLOR(FG_HEX), ton ? 0.95 : 0.7,
+                  PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_LEFT);
+
+    /* On/off toggle */
+    draw_toggle(cr, g_nl.toggle_x, g_nl.toggle_y,
+                BLUE_TOGGLE_W, BLUE_TOGGLE_H, ton,
+                g_theme.accent, g_npop.hover_night_toggle);
+
+    /* Temperature slider */
+    draw_slider(cr, g_nl.sx, g_nl.sy,
+                g_nl.sxmax - g_nl.sx, BLUE_SLIDER_H,
+                g_nl.pct, BLUE_KNOB_R, g_theme.accent,
+                ton ? 1.0 : 0.45, ton ? 1.0 : 0.7,
+                g_nl.dragging);
+
+    char tlab[16];
+    snprintf(tlab, sizeof(tlab), "%dK", blue_cur_temp());
+    sys_draw_text(cr, g_nl.sxmax, g_nl.sy - 10, 46, 20,
+                  tlab, FONT_SIZE,
+                  COLOR(FG_HEX), ton ? 0.95 : 0.55,
+                  PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_RIGHT);
+}
+
 /* The flyouts that hang off the top of the bar. They live on their own layer
  * surface rather than being stacked into the bar's buffer, so opening one no
  * longer reallocates the bar or makes it repaint. They normally close their
@@ -13632,81 +13789,6 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
 
-        /* Night light box (blue filter) -- header + slider */
-        {
-            double bl_y = wspop_blue_y();
-            double box_x = px + MENU_PADDING;
-            double box_w = pw - MENU_PADDING * 2;
-            double hc = bl_y + BLUE_HEADER_H / 2.0;
-            int bl_hover = (g_wspop.hover_row == -3 || g_wspop.hover_row == -4);
-            int ton = g_wspop.blue_on;
-
-            if (bl_hover) {
-                draw_hover_row(cr, box_x, bl_y, box_w, BLUE_BOX_H,
-                               WS_WP_BTN_R, MENU_HOVER_A);
-                cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.8);
-                cairo_set_line_width(cr, 1.2);
-                cairo_new_path(cr);
-                rounded_rect(cr, box_x, bl_y, box_w, BLUE_BOX_H, WS_WP_BTN_R);
-                cairo_stroke(cr);
-            } else {
-                cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.45);
-                cairo_set_line_width(cr, 1.2);
-                cairo_new_path(cr);
-                rounded_rect(cr, box_x, bl_y, box_w, BLUE_BOX_H, WS_WP_BTN_R);
-                cairo_stroke(cr);
-            }
-
-            /* Moon icon (crescent) */
-            double mr = WS_WP_ICON / 2.0;
-            double mx = box_x + 10 + mr;
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), ton ? 0.95 : 0.6);
-            cairo_new_path(cr);
-            cairo_arc(cr, mx, hc, mr, 0, 2 * M_PI);
-            cairo_fill(cr);
-            if (bl_hover) {
-                cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
-            } else {
-                cairo_set_source_rgba(cr, COLOR(BG_HEX), BG_A);
-            }
-            cairo_new_path(cr);
-            cairo_arc(cr, mx + mr * 0.45, hc - mr * 0.15, mr * 0.72, 0, 2 * M_PI);
-            cairo_fill(cr);
-
-            /* Header label */
-            double label_x = box_x + 10 + 2 * mr + 8;
-            double label_w = g_wspop.blue_toggle_x - 8 - label_x;
-            if (label_w < 0) label_w = 0;
-            sys_draw_text(cr, label_x, bl_y, label_w, BLUE_HEADER_H,
-                          "Night light", FONT_SIZE,
-                          COLOR(FG_HEX), ton ? 0.95 : 0.7,
-                          PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_LEFT);
-
-            /* On/off toggle */
-            int thover = (g_wspop.hover_row == -3);
-            draw_toggle(cr, g_wspop.blue_toggle_x, g_wspop.blue_toggle_y,
-                        BLUE_TOGGLE_W, BLUE_TOGGLE_H, ton,
-                        g_theme.accent, thover);
-        }
-
-        /* Night light slider row (blue filter) */
-        {
-            int ton = g_wspop.blue_on;
-            draw_slider(cr, g_wspop.blue_sx, g_wspop.blue_sy,
-                        g_wspop.blue_sxmax - g_wspop.blue_sx, BLUE_SLIDER_H,
-                        g_wspop.blue_pct, BLUE_KNOB_R, g_theme.accent,
-                        ton ? 1.0 : 0.45, ton ? 1.0 : 0.7,
-                        g_wspop.blue_dragging);
-
-            /* Temperature label */
-            char tlab[16];
-            snprintf(tlab, sizeof(tlab), "%dK", blue_cur_temp());
-            sys_draw_text(cr, g_wspop.blue_sxmax, g_wspop.blue_sy - 10, 46, 20,
-                          tlab, FONT_SIZE,
-                          COLOR(FG_HEX), ton ? 0.95 : 0.55,
-                          PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_RIGHT);
-        }
-
         /* Workspace buttons (bottom row) */
         for (int i = 0; i < g_ws.ws_count; i++) {
             double step = WS_BTN_SIZE + WS_BTN_GAP;
@@ -13963,6 +14045,14 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
     }
 
     if (g_npop.open) {
+        /* The notification sheet owns a horizontal transition from the right
+         * edge of the output, isolated from the strip's own vertical ease. */
+        int npop_slide = g_npop_trans.active;
+        if (npop_slide) {
+            transition_advance(&g_npop_trans);
+            cairo_push_group(cr);
+            cairo_translate(cr, g_npop_trans.y, 0);
+        }
         notifpop_recalc_layout();
         double px = g_npop.x;
         double py = g_npop.y;
@@ -14073,9 +14163,12 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             rounded_rect(cr, card_x, card_y, card_w, card_h, 6);
             cairo_fill(cr);
 
+            /* Night light control fills the top of the card. */
+            night_light_draw(cr);
+
             double gap = 8.0;
             double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
-            double by = card_y + 8;
+            double by = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP;
             for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
                 double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
                 int hover = (g_npop.hover_action == i);
@@ -14195,6 +14288,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
 
         cairo_restore(cr);
+
+        if (npop_slide) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, g_npop_trans.alpha);
+        }
     }
 
     if (g_wlp.open)
@@ -15145,8 +15243,16 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
     b->fly_needs_render = 1;
     if (g_fly_trans.pending_open) {
         g_fly_trans.pending_open = 0;
-        transition_begin_open(&g_fly_trans, (double)b->fly_cfg_height,
-                              &b->fly_needs_render);
+        if (g_npop_slide_pending) {
+            /* The notification panel eases in horizontally from the right, so
+             * the strip itself appears at rest behind it. */
+            g_npop_slide_pending = 0;
+            transition_cancel(&g_fly_trans);
+            notif_slide_start();
+        } else {
+            transition_begin_open(&g_fly_trans, (double)b->fly_cfg_height,
+                                  &b->fly_needs_render);
+        }
     }
 }
 
@@ -15692,13 +15798,19 @@ flyout_update_size(struct bar *b)
             return;
         if (b->fly_popup && b->fly_surf_configured && b->fly_cairo) {
             int scale = b->scale ? b->scale : 1;
+            int horiz = g_fly_close_horizontal;
+            double dist = horiz ? (g_bar.width - g_npop.x)
+                                : (double)b->fly_surf_height;
+            if (horiz && dist < 1.0) dist = b->fly_surf_height;
             if (transition_begin_close(&g_fly_trans, b->fly_cairo,
                                        b->fly_surf_width * scale,
                                        b->fly_surf_height * scale,
-                                       scale, b->fly_surf_height,
+                                       scale, dist,
                                        &b->fly_needs_render,
-                                       flyout_close_done))
+                                       flyout_close_done)) {
+                g_fly_trans.horizontal = horiz;
                 return;
+            }
         }
         if (b->fly_popup) flyout_surface_destroy(b);
         return;
@@ -15711,8 +15823,13 @@ flyout_update_size(struct bar *b)
     if (g_fly_trans.closing || g_fly_trans.pending_open) {
         transition_cancel(&g_fly_trans);
         if (b->fly_popup && b->fly_surf_height == h) {
-            /* Same height: no configure is coming, so start the ease now. */
-            transition_begin_open(&g_fly_trans, (double)h, &b->fly_needs_render);
+            /* Same height: no configure is coming. The notification panel
+             * starts its own horizontal slide instead of the strip's vertical
+             * ease; notif_slide_kick() runs right after this returns. */
+            if (g_npop_slide_pending)
+                b->fly_needs_render = 1;
+            else
+                transition_begin_open(&g_fly_trans, (double)h, &b->fly_needs_render);
         } else {
             /* The strip has to resize before the new content can be drawn.
              * Show one transparent frame so the old content disappears
@@ -15729,6 +15846,7 @@ flyout_update_size(struct bar *b)
             g_fly_trans.start_us = g_get_monotonic_time();
             g_fly_trans.active = 1;
             g_fly_trans.pending_open = 1;
+            g_fly_trans.horizontal = 0;
             b->fly_needs_render = 1;
         }
     }
@@ -16783,7 +16901,7 @@ pointer_refresh_hover(void)
     changed |= menu_hover_refresh(on_menu);
     changed |= osk_hover_refresh(on_osk);
     changed |= bar_hover_refresh(on_bar, on_fly);
-    if (g_wspop.blue_dragging)
+    if (g_nl.dragging)
         blue_set_from_x(g_pointer.x);
     if (g_gpopup.scroll_drag) {
         gpopup_scrollbar_set_from_x(g_pointer.x, g_gpopup.scroll_drag_off);
@@ -16920,10 +17038,10 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             osk_key_release();
             g_volpop.dragging = 0;
             g_gpopup.scroll_drag = 0;
-            if (g_wspop.blue_dragging) {
+            if (g_nl.dragging) {
                 /* The filter already tracked every motion event, so the
                  * release only has to persist the final value. */
-                g_wspop.blue_dragging = 0;
+                g_nl.dragging = 0;
                 blue_save();
                 render_request();
             }
@@ -17063,16 +17181,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (popup_coords_safe(time) && g_wspop.open && on_flyout_surface()) {
         int row = wspop_hit_test(g_pointer.x, g_pointer.y);
-        if (button == BTN_LEFT && row == -3) {
-            blue_toggle();
-            render_request();
-            return;
-        }
-        if (button == BTN_LEFT && blue_slider_hit_test(g_pointer.x, g_pointer.y)) {
-            g_wspop.blue_dragging = 1;
-            blue_set_from_x(g_pointer.x);
-            return;
-        }
         if (row >= 0) {
             workspace_switch_to(row);
             render_request();
@@ -17179,6 +17287,16 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (popup_coords_safe(time) && g_npop.open && on_flyout_surface()) {
         if (button == BTN_LEFT) {
+            if (notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y)) {
+                blue_toggle();
+                render_request();
+                return;
+            }
+            if (blue_slider_hit_test(g_pointer.x, g_pointer.y)) {
+                g_nl.dragging = 1;
+                blue_set_from_x(g_pointer.x);
+                return;
+            }
             int act = notifpop_action_hit_test(g_pointer.x, g_pointer.y);
             if (act >= 0) {
                 notifpop_action_activate(act);
@@ -17959,17 +18077,19 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
         return;
     }
 
+    /* Wheel over the night light slider adjusts it instead of scrolling the
+     * notification list underneath. */
+    int over_blue = on_fly && popup_coords_safe(t) && g_npop.open &&
+                    blue_slider_hit_test(g_pointer.x, g_pointer.y);
+    if (over_blue) {
+        blue_scroll(delta > 0 ? -5 : 5);
+        return;
+    }
+
     int over_notif = on_fly && popup_coords_safe(t) && g_npop.open &&
                      notifpop_hit_test(g_pointer.x, g_pointer.y);
     if (over_notif) {
         notifpop_scroll(delta < 0 ? -30.0 : 30.0);
-        return;
-    }
-
-    int over_blue = on_fly && popup_coords_safe(t) && g_wspop.open &&
-                    blue_slider_hit_test(g_pointer.x, g_pointer.y);
-    if (over_blue) {
-        blue_scroll(delta > 0 ? -5 : 5);
         return;
     }
 

@@ -262,6 +262,11 @@
 #define WS_ICON_LW      1.3
 #define WS_ICON_INSET   (WS_ICON_LW / 2.0)
 
+/* Floor for the width the bar's top-row popups share (workspaces, volume,
+ * weather, calendar) so they line up as a single column. The workspace row can
+ * be narrower than this on its own, so the shared width never drops below it. */
+#define POPUP_PANEL_MIN_W 192
+
 /* Quick-action buttons in the workspace popup, drawn with the same row height,
  * border style and icon size (WS_WP_ICON) as the wallpaper button. Buttons are
  * grouped into rows by the ws_act_row[] table in jtlab.c: those sharing a row
@@ -274,7 +279,8 @@
 #define WS_ACT_PAD      10
 #define WS_ACT_LABEL_W  80
 
-/* Night light (blue light filter) block inside the workspace popup.
+/* Night light (blue light filter) block at the top of the notification panel's
+ * quick-actions card.
  * A header box (same height/border style as the wallpaper button) holds the
  * moon icon, the "Night light" label and the on/off toggle; the temperature
  * slider sits in its own row directly below. The slider maps 0-100% intensity
