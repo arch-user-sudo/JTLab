@@ -307,6 +307,7 @@ struct bar {
     cairo_surface_t *cairo;
     cairo_t *cr;
     _Atomic int needs_render;
+    int anim_clock;         /* commit a tiny damage to keep frame callbacks coming */
     struct wl_callback *frame_cb;
     int frame_pending;
     int resize_pending;
@@ -413,6 +414,7 @@ struct hover_delay {
     int shown;
     guint timer;            /* delayed show, still a real GLib timeout */
     AnimSrc *anim_src;      /* 150ms reveal, ticked on the frame clock */
+    _Atomic int *needs_render; /* surface this tooltip is drawn on */
     int64_t show_us;
 };
 
@@ -421,8 +423,14 @@ struct power_menu {
     struct hover_delay tip;
 };
 
-static struct power_menu g_pmenu = { .hover = -1, .tip = { .target = -1 } };
-static struct hover_delay g_bar_app_tip = { .target = -1 };
+static struct power_menu g_pmenu = {
+    .hover = -1,
+    .tip = { .target = -1, .needs_render = &g_bar.menu_needs_render },
+};
+static struct hover_delay g_bar_app_tip = {
+    .target = -1,
+    .needs_render = &g_bar.fly_needs_render,
+};
 
 enum { SYS_STAT_RAM, SYS_STAT_CPU, SYS_STAT_GPU, SYS_STAT_COUNT };
 
@@ -2771,37 +2779,65 @@ anim_tick_all(void)
             pp = &s->next;
         }
     }
-    if (g_anim_srcs) render_request();
+    /* Keep the bar's frame clock ticking, but don't dirty every surface: each
+     * active animation marks the surface it actually changes. The bar itself
+     * is usually static during a flyout/menu animation, so main_loop() can
+     * commit a single-pixel damage instead of repainting the whole bar. */
+    if (g_anim_srcs) g_bar.anim_clock = 1;
 }
 
 /* Generic exponential-approach scroll animation, shared by the menu, wallpaper
  * and notification popups. Holds pointers into the owner's state so the tick
  * drives that popup's own scroll/current value. */
+#define SCROLL_RATE 13.5   /* matches the old 20%/frame at 60 Hz, but time-based */
+
 struct scroll_anim {
     double *current;        /* value currently displayed */
     double *target;         /* value animating toward */
     AnimSrc **src;          /* active frame-clocked source (NULL when idle) */
     void (*on_frame)(void); /* called after each value update (if set) */
     int (*wants_render)(void); /* if set, render only while it returns 1 */
+    _Atomic int *needs_render; /* surface to dirty instead of all of them */
+    gint64 last_us;         /* previous tick, for refresh-rate independence */
 };
+
+static void
+scroll_anim_render(struct scroll_anim *a)
+{
+    if (a->wants_render && !a->wants_render())
+        return;
+    if (a->needs_render)
+        *a->needs_render = 1;
+    else
+        render_request();
+}
 
 static gboolean
 scroll_anim_tick(void *data)
 {
     struct scroll_anim *a = data;
+    gint64 now = g_get_monotonic_time();
+    double dt = a->last_us ? (double)(now - a->last_us) / 1000000.0
+                           : 1.0 / 60.0;
+    a->last_us = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.1) dt = 0.1;   /* don't lurch after a stall */
+
     double diff = *a->target - *a->current;
     if (fabs(diff) < 0.5) {
         *a->current = *a->target;
         *a->src = NULL;
         if (a->on_frame) a->on_frame();
-        if (!a->wants_render || a->wants_render())
-            render_request();
+        scroll_anim_render(a);
         return G_SOURCE_REMOVE;
     }
-    *a->current += diff * 0.2;
+    /* Same exponential approach as the popup transitions, but stepped by real
+     * elapsed time so a 144 Hz output eases at the same speed as a 60 Hz one. */
+    double p = 1.0 - exp(-SCROLL_RATE * dt);
+    if (p > 1.0) p = 1.0;
+    *a->current += diff * p;
     if (a->on_frame) a->on_frame();
-    if (!a->wants_render || a->wants_render())
-        render_request();
+    scroll_anim_render(a);
     return G_SOURCE_CONTINUE;
 }
 
@@ -2809,6 +2845,7 @@ static void
 scroll_anim_start(struct scroll_anim *a)
 {
     if (*a->src) return;
+    a->last_us = g_get_monotonic_time();
     *a->src = anim_src_new(scroll_anim_tick, a);
 }
 
@@ -4784,6 +4821,7 @@ static struct scroll_anim menu_anim = {
     .target  = &g_bar.menu_scroll_target_px,
     .src     = &g_bar.menu_anim_src,
     .wants_render = menu_anim_wants_render,
+    .needs_render = &g_bar.menu_needs_render,
 };
 
 static void
@@ -4847,6 +4885,7 @@ static struct scroll_anim mid_pinned_anim = {
     .target  = &g_bar.mid_scroll_target_px,
     .src     = &g_bar.mid_anim_src,
     .wants_render = menu_anim_wants_render,
+    .needs_render = &g_bar.menu_needs_render,
 };
 
 static void
@@ -8054,6 +8093,7 @@ static struct scroll_anim notif_anim = {
     .target   = &g_npop.target_scroll,
     .src      = &g_npop.anim_src,
     .wants_render = notif_anim_wants_render,
+    .needs_render = &g_bar.fly_needs_render,
 };
 
 static void
@@ -8613,6 +8653,7 @@ static struct scroll_anim wlp_anim = {
     .target   = &g_wlp.target_px,
     .src      = &g_wlp.anim_src,
     .on_frame = wlp_anim_on_frame,
+    .needs_render = &g_bar.fly_needs_render,
 };
 
 static void
@@ -14954,6 +14995,23 @@ static const struct wl_callback_listener frame_listener = {
     .done = bar_frame_done,
 };
 
+/* Keep the bar's frame callbacks coming while an animation is running on one
+ * of the other surfaces. The bar contents are usually unchanged, so damage a
+ * single pixel instead of repainting and re-uploading the whole bar buffer.
+ * The compositor still presents the (identical) bar and fires the callback,
+ * which is what anim_tick_all() runs from. */
+static void
+bar_anim_frame(struct bar *b)
+{
+    if (!b->configured || b->frame_pending || !b->pool.buffer) return;
+    wl_surface_damage_buffer(b->surface, 0, 0, 1, 1);
+    if (b->frame_cb) wl_callback_destroy(b->frame_cb);
+    b->frame_cb = wl_surface_frame(b->surface);
+    wl_callback_add_listener(b->frame_cb, &frame_listener, b);
+    b->frame_pending = 1;
+    wl_surface_commit(b->surface);
+}
+
 
 static void
 menu_frame_done(void *data, struct wl_callback *cb, uint32_t time)
@@ -16942,14 +17000,23 @@ hover_delay_clear(struct hover_delay *d)
     d->show_us = 0;
 }
 
+static void
+hover_delay_render(struct hover_delay *d)
+{
+    if (d->needs_render)
+        *d->needs_render = 1;
+    else
+        render_request();
+}
+
 static gboolean
 hover_delay_anim_tick(void *data)
 {
     struct hover_delay *d = data;
     if (!d->shown) { d->anim_src = NULL; return G_SOURCE_REMOVE; }
     double t = (double)(g_get_monotonic_time() - d->show_us) / 150000.0;
-    if (t >= 1.0) { d->anim_src = NULL; render_request(); return G_SOURCE_REMOVE; }
-    render_request();
+    if (t >= 1.0) { d->anim_src = NULL; hover_delay_render(d); return G_SOURCE_REMOVE; }
+    hover_delay_render(d);
     return G_SOURCE_CONTINUE;
 }
 
@@ -16966,7 +17033,7 @@ hover_delay_fire(void *data)
     }
     d->anim_src = anim_src_new(hover_delay_anim_tick, d);
     popup_size_changed();
-    render_request();
+    hover_delay_render(d);
     return G_SOURCE_REMOVE;
 }
 
@@ -16990,7 +17057,7 @@ hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms)
     d->show_us = 0;
     popup_size_changed();
     if (target < 0) {
-        render_request();
+        hover_delay_render(d);
         return;
     }
     if (!g_sni.glib_ctx) return;
@@ -19542,6 +19609,7 @@ main_loop(void)
         if (g_bar.needs_render && g_bar.configured && !g_bar.frame_pending) {
             bar_render(&g_bar);
             g_bar.needs_render = 0;
+            g_bar.anim_clock = 0;
         }
         if (g_bar.fly_needs_render && g_bar.fly_surf_configured &&
             !g_bar.fly_frame_pending) {
@@ -19557,6 +19625,13 @@ main_loop(void)
             !g_bar.osk_frame_pending) {
             osk_surface_render(&g_bar);
             g_bar.osk_needs_render = 0;
+        }
+        /* An animation on a flyout/menu/keyboard still needs the bar's frame
+         * callback to advance. Commit a one-pixel damage without touching the
+         * bar's pixels so the clock keeps running cheaply. */
+        if (g_bar.anim_clock && g_bar.configured && !g_bar.frame_pending) {
+            bar_anim_frame(&g_bar);
+            g_bar.anim_clock = 0;
         }
         /* Normally glib_epoll_poll() flushes before it waits. Flush here as
          * well so a ready GLib source can't defer this commit by an iteration. */
