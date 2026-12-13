@@ -2862,6 +2862,10 @@ static struct transition g_fly_trans;
 static struct transition g_menu_trans;
 static struct transition g_osk_trans;
 
+/* Set after a flyout buffer is (re)allocated or fully repainted, so the next
+ * commit must damage the whole surface instead of an animated sub-region. */
+static int g_fly_full_damage = 1;
+
 /* Exponential approach. 18/s is the continuous-time equivalent of the old
  * 25% per 16ms step: exp(-18 * 0.016) ~= 0.75. */
 #define TRANS_RATE 18.0
@@ -2962,6 +2966,33 @@ transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
     t->alpha = 0.0;
     t->y_target = 0.0;
     t->alpha_target = 1.0;
+    t->start_y = t->y;
+    t->start_alpha = t->alpha;
+    t->start_us = g_get_monotonic_time();
+    if (t->flag) *t->flag = 1;
+    transition_start(t);
+}
+
+/* Ease live content back out without a snapshot. Used by a popup that owns
+ * only part of the flyout strip: the rest of the strip keeps drawing, so a
+ * whole-surface snapshot would freeze it. The owner animates its subtree and
+ * tears it down from `done`. */
+static void
+transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
+                      void (*done)(void))
+{
+    transition_stop(t);
+    t->snapshot = NULL;
+    t->flag = flag;
+    t->done = done;
+    t->closing = 1;
+    t->pending_open = 0;
+    t->horizontal = 0;
+    t->active = 1;
+    t->y = 0.0;
+    t->alpha = 1.0;
+    t->y_target = dist;
+    t->alpha_target = 0.0;
     t->start_y = t->y;
     t->start_alpha = t->alpha;
     t->start_us = g_get_monotonic_time();
@@ -7413,6 +7444,7 @@ struct wall_entry_staging {
 
 struct wall_popup {
     int open;
+    int closing;            /* fading out; still drawn until the transition ends */
     double x, y, w, h;
     double scroll;
     double max_scroll;
@@ -7733,6 +7765,13 @@ static void wlp_reposition(void);
 static struct transition g_npop_trans;
 static int g_npop_slide_pending;
 static int g_fly_close_horizontal;
+static int g_fly_skip_close;
+
+/* The wallpaper picker can sit on top of the full-height notification sheet,
+ * where the strip is already at its final size and would not animate. Give the
+ * picker its own vertical ease so it still rises from behind the bar and fades
+ * back out when dismissed. */
+static struct transition g_wlp_trans;
 
 static void
 notif_slide_start(void)
@@ -7743,6 +7782,9 @@ notif_slide_start(void)
      * position. */
     double dist = g_bar.width - g_npop.x;
     if (dist < 1.0) dist = g_npop.w;
+    /* The sheet owns its motion: make sure no leftover strip ease wraps the
+     * draw in a group (that was the source of the stutter). */
+    transition_cancel(&g_fly_trans);
     transition_begin_open(&g_npop_trans, dist, &g_bar.fly_needs_render);
     g_npop_trans.horizontal = 1;
     g_bar.fly_needs_render = 1;
@@ -7752,9 +7794,12 @@ static void
 notif_slide_kick(void)
 {
     if (!g_npop.open) return;
-    /* If the strip is waiting for a configure (it had to resize), the slide
-     * starts from that handler once the surface is ready. */
+    /* If the strip is waiting for a configure (it had to resize or was just
+     * created), the slide starts from that handler once the surface is ready.
+     * Starting earlier would spend part of the ease before the first frame is
+     * mapped, which can make the sheet appear already in place. */
     if (g_fly_trans.pending_open) return;
+    if (g_bar.fly_popup && !g_bar.fly_surf_configured) return;
     g_npop_slide_pending = 0;
     notif_slide_start();
 }
@@ -7776,6 +7821,42 @@ notifpop_open(void)
 
 static struct scroll_anim notif_anim;
 
+static void wlp_finish_close(void);
+
+/* Close the sheet immediately, tearing down the popup surface with it. The
+ * action buttons use this before handing control to another app so the popup
+ * grab is gone by the time that app is activated; otherwise the compositor
+ * restores focus to whatever was topmost when the grab finally ends. */
+static void
+notifpop_close_now(void)
+{
+    if (!g_npop.open) return;
+    scroll_anim_cancel(&notif_anim);
+    g_npop.scroll = g_npop.target_scroll;
+    g_npop_slide_pending = 0;
+    transition_cancel(&g_npop_trans);
+    g_npop.open = 0;
+    g_nl.visible = 0;
+    g_nl.dragging = 0;
+    g_npop.hover_row = -1;
+    g_npop.hover_trash = 0;
+    g_npop.hover_clear = 0;
+    g_npop.hover_ctrl = -1;
+    g_npop.hover_action = -1;
+    g_npop.hover_night = 0;
+    g_npop.hover_night_toggle = 0;
+    wlp_reposition();
+    /* The picker may be up on top of the sheet; drop it along with the strip
+     * so its state cannot outlive the surface we are about to destroy. */
+    g_fly_skip_close = 1;
+    if (g_wlp.open) {
+        wlp_finish_close();
+    } else {
+        popup_size_changed();
+    }
+    g_fly_skip_close = 0;
+}
+
 static void
 notifpop_close(void)
 {
@@ -7795,6 +7876,10 @@ notifpop_close(void)
     g_npop.hover_night = 0;
     g_npop.hover_night_toggle = 0;
     wlp_reposition();
+    /* The compositor already unmapped the strip; popup_done will destroy it,
+     * so do not ask for a resize/reposition of a dismissed popup. */
+    if (g_bar.fly_dismissed)
+        return;
     /* Let flyout_update_size know the sheet leaving the strip is the
      * notification panel, so it eases back out to the right. */
     g_fly_close_horizontal = 1;
@@ -7914,12 +7999,15 @@ notifpop_action_activate(int idx)
 {
     if (idx == 0) {
         static int64_t launched_at_ms;
+        /* Drop the popup (and its grab) first, then activate the app, so the
+         * compositor cannot restore focus to the old window behind it. */
+        notifpop_close_now();
         launch_or_focus_app("jtspeedtest", SPEEDTEST_CMD, &launched_at_ms);
     } else if (idx == 1) {
         /* Toggle the picker while keeping the notification panel open. The
          * picker sits on top of the bar like every other flyout, and the strip
          * is sized to the taller panel, so neither pushes the other off-screen. */
-        if (g_wlp.open) {
+        if (g_wlp.open && !g_wlp.closing) {
             wlp_close();
             osk_resume();
         } else {
@@ -7930,6 +8018,7 @@ notifpop_action_activate(int idx)
             wlp_open();
         }
     } else if (idx == 2) {
+        notifpop_close_now();
         shot_begin();
     }
 }
@@ -8445,8 +8534,16 @@ wlp_reposition(void)
 static void
 wlp_open(void)
 {
-    if (g_wlp.open)
+    if (g_wlp.open && !g_wlp.closing)
         return;
+    if (g_wlp.closing) {
+        /* The picker is still fading out; snap it back to rest instead of
+         * rebuilding thumbnails for a second time. */
+        transition_cancel(&g_wlp_trans);
+        g_wlp.closing = 0;
+        g_bar.fly_needs_render = 1;
+        return;
+    }
     if (g_wlp.loader) {
         g_thread_join(g_wlp.loader);
         g_wlp.loader = NULL;
@@ -8492,6 +8589,17 @@ wlp_open(void)
         g_wlp.loader = g_thread_new("wlp-load", wlp_loader_thread, NULL);
 
     popup_size_changed();
+
+    /* When the strip is already up at its resting size (the full-height
+     * notification sheet), the picker has to animate itself; otherwise the
+     * strip's configure eases it in as usual. */
+    if (g_bar.fly_popup && g_bar.fly_surf_configured &&
+        !g_fly_trans.pending_open && !g_fly_trans.closing &&
+        !g_fly_trans.active) {
+        transition_begin_open(&g_wlp_trans, g_wlp.h,
+                              &g_bar.fly_needs_render);
+        g_bar.fly_needs_render = 1;
+    }
 }
 
 static void
@@ -8530,10 +8638,12 @@ wlp_scroll(double delta)
 }
 
 static void
-wlp_close(void)
+wlp_finish_close(void)
 {
+    transition_cancel(&g_wlp_trans);
     if (!g_wlp.open) return;
     g_wlp.open = 0;
+    g_wlp.closing = 0;
     g_wlp.hover_idx = -1;
     wlp_scroll_anim_cancel();
     if (g_wlp.loader) {
@@ -8544,10 +8654,41 @@ wlp_close(void)
     popup_size_changed();
 }
 
+static void
+wlp_close_done(void)
+{
+    wlp_finish_close();
+}
+
+static void
+wlp_close(void)
+{
+    if (!g_wlp.open || g_wlp.closing) return;
+    g_wlp.hover_idx = -1;
+    wlp_scroll_anim_cancel();
+
+    /* Only the coexistence case gets a dismiss animation: with the
+     * notification sheet still open the strip keeps its size, so the picker
+     * can fade back down on its own. Any other close is coupled to the strip
+     * itself easing out, and a second animation would fight it. */
+    int strip_anim = g_fly_trans.active || g_fly_trans.pending_open ||
+                     g_fly_trans.closing;
+    if (!g_npop.open || strip_anim || g_bar.fly_dismissed ||
+        !g_bar.fly_popup || !g_bar.fly_surf_configured) {
+        wlp_finish_close();
+        return;
+    }
+
+    g_wlp.closing = 1;
+    transition_begin_hide(&g_wlp_trans, g_wlp.h, &g_bar.fly_needs_render,
+                          wlp_close_done);
+    g_bar.fly_needs_render = 1;
+}
+
 static int
 wlp_hit_test(double px, double py)
 {
-    if (!g_wlp.open) return -1;
+    if (!g_wlp.open || g_wlp.closing) return -1;
     double body_h = g_wlp.h - PPADDING;
     if (!in_rect(px, py, g_wlp.x, g_wlp.y, g_wlp.w, body_h)) return -1;
 
@@ -14050,7 +14191,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         int npop_slide = g_npop_trans.active;
         if (npop_slide) {
             transition_advance(&g_npop_trans);
-            cairo_push_group(cr);
+            /* The sheet enters from fully off-screen, so there is nothing to
+             * fade: translating alone avoids a full-surface cairo group (and
+             * its per-frame allocation), which made the slide stutter. */
+            cairo_save(cr);
             cairo_translate(cr, g_npop_trans.y, 0);
         }
         notifpop_recalc_layout();
@@ -14289,14 +14433,31 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
 
-        if (npop_slide) {
-            cairo_pop_group_to_source(cr);
-            cairo_paint_with_alpha(cr, g_npop_trans.alpha);
-        }
+        if (npop_slide)
+            cairo_restore(cr);
     }
 
-    if (g_wlp.open)
+    if (g_wlp.open) {
+        int wlp_animate = g_wlp_trans.active || g_wlp.closing;
+        if (wlp_animate) {
+            transition_advance(&g_wlp_trans);
+            /* Bound the animation group to the picker so a frame does not
+             * allocate and composite a full-surface group. */
+            cairo_save(cr);
+            cairo_new_path(cr);
+            cairo_rectangle(cr, g_wlp.x, g_wlp.y + g_wlp_trans.y,
+                            g_wlp.w, g_wlp.h);
+            cairo_clip(cr);
+            cairo_push_group(cr);
+            cairo_translate(cr, 0, g_wlp_trans.y);
+        }
         wlp_draw(cr, pl);
+        if (wlp_animate) {
+            cairo_pop_group_to_source(cr);
+            cairo_paint_with_alpha(cr, g_wlp_trans.alpha);
+            cairo_restore(cr);
+        }
+    }
 
     {
         double cx = 0;
@@ -14711,6 +14872,11 @@ struct surf_commit {
     struct shm_pool *pool;
     cairo_surface_t *cairo;
     int width, height, scale;
+    /* Optional logical damage rect. Flyouts that animate only a sub-region
+     * (the side sheet, the wallpaper picker) use this so the compositor does
+     * not upload the whole full-screen buffer every frame. */
+    int damage_valid;
+    int damage_x, damage_y, damage_w, damage_h;
     struct wl_callback **frame_cb;
     int *frame_pending;
     const struct wl_callback_listener *listener;
@@ -14731,7 +14897,13 @@ surf_commit(struct surf_commit *c)
     }
     wl_surface_set_buffer_scale(c->surface, scale);
     wl_surface_attach(c->surface, c->pool->buffer, 0, 0);
-    wl_surface_damage_buffer(c->surface, 0, 0, phys_w, phys_h);
+    if (c->damage_valid) {
+        wl_surface_damage_buffer(c->surface,
+                                 c->damage_x * scale, c->damage_y * scale,
+                                 c->damage_w * scale, c->damage_h * scale);
+    } else {
+        wl_surface_damage_buffer(c->surface, 0, 0, phys_w, phys_h);
+    }
 
     if (*c->frame_cb) wl_callback_destroy(*c->frame_cb);
     *c->frame_cb = wl_surface_frame(c->surface);
@@ -15130,6 +15302,44 @@ fly_commit(struct bar *b)
         .listener = &fly_frame_listener,
         .listener_data = b,
     };
+
+    /* While a single panel slides within the strip, only that panel's travel
+     * region changes. Limiting the commit to it keeps the compositor from
+     * uploading the full full-screen buffer on every animated frame. */
+    double x0 = 1e9, y0 = 1e9, x1 = -1e9, y1 = -1e9;
+    int partial = 0;
+    if (g_npop.open && g_npop_trans.active) {
+        /* The sheet enters from the right edge, so everything from its resting
+         * left edge to the surface edge is part of the travel region. */
+        x0 = fmin(x0, g_npop.x);
+        y0 = fmin(y0, g_npop.y);
+        x1 = fmax(x1, b->fly_surf_width);
+        y1 = fmax(y1, g_npop.y + g_npop.h);
+        partial = 1;
+    }
+    if (g_wlp.open && (g_wlp_trans.active || g_wlp.closing)) {
+        x0 = fmin(x0, g_wlp.x);
+        y0 = fmin(y0, g_wlp.y);
+        x1 = fmax(x1, g_wlp.x + g_wlp.w);
+        y1 = fmax(y1, b->fly_surf_height);
+        partial = 1;
+    }
+    if (partial) {
+        x0 = fmax(0.0, floor(x0) - 2.0);
+        y0 = fmax(0.0, floor(y0) - 2.0);
+        x1 = fmin((double)b->fly_surf_width, ceil(x1) + 2.0);
+        y1 = fmin((double)b->fly_surf_height, ceil(y1) + 2.0);
+        if (!g_fly_full_damage && x1 > x0 && y1 > y0) {
+            c.damage_valid = 1;
+            c.damage_x = (int)x0;
+            c.damage_y = (int)y0;
+            c.damage_w = (int)(x1 - x0);
+            c.damage_h = (int)(y1 - y0);
+        }
+    }
+    if (!c.damage_valid)
+        g_fly_full_damage = 0;
+
     surf_commit(&c);
 }
 
@@ -15146,6 +15356,7 @@ flyout_surface_size_alloc(struct bar *b, int width, int height)
         return;
     b->fly_surf_width = width;
     b->fly_surf_height = height;
+    g_fly_full_damage = 1;
     if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
     SURFACE_CLEAR(b->fly_cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
@@ -15253,6 +15464,11 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
             transition_begin_open(&g_fly_trans, (double)b->fly_cfg_height,
                                   &b->fly_needs_render);
         }
+    } else if (g_npop_slide_pending) {
+        /* Freshly created strip for the notification sheet: start the slide
+         * now that the surface is mapped, so the full travel is visible. */
+        g_npop_slide_pending = 0;
+        notif_slide_start();
     }
 }
 
@@ -15353,6 +15569,19 @@ flyout_surface_destroy(struct bar *b)
 {
     if (!b->fly_popup && !b->fly_xdg_surface && !b->fly_surface) return;
     transition_cancel(&g_fly_trans);
+    transition_cancel(&g_wlp_trans);
+    if (g_wlp.closing) {
+        /* The picker was mid-dismiss when the strip went away; drop it without
+         * asking for another resize (we are already tearing the surface down). */
+        g_wlp.closing = 0;
+        g_wlp.open = 0;
+        wlp_scroll_anim_cancel();
+        if (g_wlp.loader) {
+            g_thread_join(g_wlp.loader);
+            g_wlp.loader = NULL;
+        }
+        wlp_free_thumbs();
+    }
     if (b->fly_popup) {
         xdg_popup_destroy(b->fly_popup);
         b->fly_popup = NULL;
@@ -15788,8 +16017,9 @@ flyout_update_size(struct bar *b)
     if (h <= 0) {
         /* The compositor already dismissed the grab, so there is no mapped
          * surface left to animate; tear the popup down now. */
-        if (b->fly_dismissed) {
-            flyout_surface_destroy(b);
+        if (b->fly_dismissed || g_fly_skip_close) {
+            transition_cancel(&g_fly_trans);
+            if (b->fly_popup) flyout_surface_destroy(b);
             return;
         }
         /* Nothing should be open. If the strip is still up, ease it out and
@@ -16889,11 +17119,11 @@ pointer_refresh_hover(void)
     changed |= notifpop_hover_refresh(on_fly);
     {
         int old = g_wlp.hover_idx;
-        g_wlp.hover_idx = (g_wlp.open && on_fly)
+        g_wlp.hover_idx = (g_wlp.open && !g_wlp.closing && on_fly)
             ? wlp_hit_test(g_pointer.x, g_pointer.y) : -1;
         if (old != g_wlp.hover_idx) changed = 1;
         int oldp = g_wlp.hover_power;
-        g_wlp.hover_power = (g_wlp.open && on_fly)
+        g_wlp.hover_power = (g_wlp.open && !g_wlp.closing && on_fly)
             ? wlp_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
         if (oldp != g_wlp.hover_power) changed = 1;
     }
@@ -17258,8 +17488,10 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
     }
 
     /* The wallpaper picker is drawn on top of the notification panel, so it
-     * gets first refusal on the click when both are open. */
-    if (popup_coords_safe(time) && g_wlp.open && on_flyout_surface()) {
+     * gets first refusal on the click when both are open. A picker that is
+     * already fading out no longer takes input. */
+    if (popup_coords_safe(time) && g_wlp.open && !g_wlp.closing &&
+        on_flyout_surface()) {
         if (button == BTN_LEFT && wlp_toggle_hit_test(g_pointer.x, g_pointer.y)) {
             wlp_toggle_power();
             return;
@@ -18070,6 +18302,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
     }
 
     int over_wlp = on_fly && popup_coords_safe(t) && g_wlp.open &&
+                   !g_wlp.closing &&
                    in_rect(g_pointer.x, g_pointer.y, g_wlp.x, g_wlp.y,
                            g_wlp.w, g_wlp.h - PPADDING);
     if (over_wlp) {
