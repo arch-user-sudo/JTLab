@@ -2894,6 +2894,35 @@ scroll_anim_cancel(struct scroll_anim *a)
     }
 }
 
+/* Move a smooth-scrolled target by delta, clamped to [0, max], and start its
+ * animation. Returns 1 when the target changed. Shared by all scroll_anim
+ * users (menu, pinned panel, notification popup, wallpaper popup). */
+static int
+smooth_scroll_by(struct scroll_anim *a, double *target, double delta, double max)
+{
+    double v = *target + delta;
+    if (v < 0.0) v = 0.0;
+    if (v > max) v = max;
+    if (fabs(v - *target) < 1e-9) return 0;
+    *target = v;
+    scroll_anim_start(a);
+    return 1;
+}
+
+/* Move a row-based smooth-scrolled list to new_row and animate the pixel
+ * target. Shared by the menu apps list and the pinned panel list. */
+static void
+smooth_scroll_row_to(struct scroll_anim *a, int *row, int new_row, int max_row,
+                     double *target_px, double row_h)
+{
+    int old = *row;
+    *row = clampd(new_row, 0, max_row);
+    if (*row == old) return;
+    double target = (*row) * row_h;
+    if (smooth_scroll_by(a, target_px, target - *target_px, max_row * row_h))
+        render_request();
+}
+
 /* ---------------------------------------------------------------------------
  * Popup slide/fade transitions
  *
@@ -4846,32 +4875,16 @@ static struct scroll_anim menu_anim = {
 };
 
 static void
-menu_scroll_anim_start(void)
-{
-    scroll_anim_start(&menu_anim);
-}
-
-static void
 menu_scroll_anim_cancel(void)
 {
     scroll_anim_cancel(&menu_anim);
 }
 
 static void
-menu_scroll_sync_target(void)
-{
-    g_bar.menu_scroll_target_px = g_bar.menu_scroll * (double)MENU_ROW_HEIGHT;
-}
-
-static void
 menu_scroll_set_row(int row)
 {
-    int old = g_bar.menu_scroll;
-    g_bar.menu_scroll = clampd(row, 0, menu_max_scroll());
-    if (g_bar.menu_scroll == old) return;
-    menu_scroll_sync_target();
-    menu_scroll_anim_start();
-    render_request();
+    smooth_scroll_row_to(&menu_anim, &g_bar.menu_scroll, row, menu_max_scroll(),
+                         &g_bar.menu_scroll_target_px, (double)MENU_ROW_HEIGHT);
 }
 
 static void mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols);
@@ -4910,35 +4923,21 @@ static struct scroll_anim mid_pinned_anim = {
 };
 
 static void
-mid_pinned_scroll_anim_start(void)
-{
-    scroll_anim_start(&mid_pinned_anim);
-}
-
-static void
 mid_pinned_scroll_anim_cancel(void)
 {
     scroll_anim_cancel(&mid_pinned_anim);
 }
 
 static void
-mid_pinned_scroll_sync_target(void)
+mid_pinned_scroll_set_row(int row)
 {
     double pad, cell, gap;
     int cols;
     mid_pinned_layout_metrics(&pad, &cell, &gap, &cols);
-    g_bar.mid_scroll_target_px = g_bar.mid_scroll * (cell + gap);
-}
-
-static void
-mid_pinned_scroll_set_row(int row)
-{
-    int old = g_bar.mid_scroll;
-    g_bar.mid_scroll = clampd(row, 0, mid_pinned_max_scroll());
-    if (g_bar.mid_scroll == old) return;
-    mid_pinned_scroll_sync_target();
-    mid_pinned_scroll_anim_start();
-    render_request();
+    (void)pad;
+    smooth_scroll_row_to(&mid_pinned_anim, &g_bar.mid_scroll, row,
+                         mid_pinned_max_scroll(), &g_bar.mid_scroll_target_px,
+                         cell + gap);
 }
 
 static int
@@ -8120,21 +8119,11 @@ static struct scroll_anim notif_anim = {
 };
 
 static void
-notifpop_anim_start(void)
-{
-    scroll_anim_start(&notif_anim);
-}
-
-static void
 notifpop_scroll(double delta)
 {
-    double old = g_npop.target_scroll;
-    g_npop.target_scroll += delta;
-    if (g_npop.target_scroll < 0) g_npop.target_scroll = 0;
-    if (g_npop.target_scroll > g_npop.max_scroll)
-        g_npop.target_scroll = g_npop.max_scroll;
-    if (fabs(g_npop.target_scroll - old) < 1e-9) return;
-    notifpop_anim_start();
+    if (!smooth_scroll_by(&notif_anim, &g_npop.target_scroll, delta,
+                          g_npop.max_scroll))
+        return;
     render_request();
 }
 
@@ -8680,12 +8669,6 @@ static struct scroll_anim wlp_anim = {
 };
 
 static void
-wlp_scroll_anim_start(void)
-{
-    scroll_anim_start(&wlp_anim);
-}
-
-static void
 wlp_scroll_anim_cancel(void)
 {
     scroll_anim_cancel(&wlp_anim);
@@ -8694,11 +8677,7 @@ wlp_scroll_anim_cancel(void)
 static void
 wlp_scroll(double delta)
 {
-    double target = g_wlp.target_px + delta;
-    if (target < 0) target = 0;
-    if (target > g_wlp.max_scroll) target = g_wlp.max_scroll;
-    g_wlp.target_px = target;
-    wlp_scroll_anim_start();
+    smooth_scroll_by(&wlp_anim, &g_wlp.target_px, delta, g_wlp.max_scroll);
 }
 
 static void
@@ -9737,6 +9716,7 @@ static void
 wlp_save_wallpaper(const char *path)
 {
     const char *sp = wlp_state_path();
+    mkdir_p_parents(sp);
     FILE *f = fopen(sp, "w");
     if (f) { fprintf(f, "%d\n%s\n", g_wlp.enabled, path); fclose(f); }
 }
@@ -12524,6 +12504,17 @@ mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols)
 }
 
 static int
+midpinned_area_hit_test(double px, double py)
+{
+    if (!g_bar.menu_open) return 0;
+    double mx = MENU_MARGIN_L;
+    double mh_body = g_bar.menu_height - PPADDING;
+    if (mh_body <= 0) return 0;
+    double mid_x = mx + POWER_COL_W + MENU_WIDTH;
+    return in_rect(px, py, mid_x, 0, (double)(SYS_COL_W + MENU_MID_GAP), mh_body);
+}
+
+static int
 midpinned_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return -1;
@@ -13407,36 +13398,20 @@ osk_toggle(void)
 }
 
 static void
-draw_tiling_icon(cairo_t *cr, double x, double y, double sz, int tiling)
+draw_tiling_icon(cairo_t *cr, double x, double y, double sz, int active)
 {
     double ix = x + 2.0;
     double iy = y + 2.5;
     double iw = sz - 4.0;
     double ih = sz - 5.0;
-    double gap = 2.0;
 
     cairo_set_line_width(cr, 1.2);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    cairo_set_source_rgba(cr, COLOR(tiling ? g_theme.accent : FG_HEX),
-                          tiling ? 1.0 : 0.85);
+    cairo_set_source_rgba(cr, COLOR(active ? g_theme.accent : FG_HEX),
+                          active ? 1.0 : 0.85);
 
-    if (tiling) {
-        double left_w = iw * 0.52 - gap / 2.0;
-        double right_x = ix + left_w + gap;
-        double right_w = iw - left_w - gap;
-        double top_h = (ih - gap) / 2.0;
-        double bot_y = iy + top_h + gap;
-        cairo_new_path(cr);
-        rounded_rect(cr, ix, iy, left_w, ih, 1.5);
-        cairo_stroke(cr);
-        cairo_new_path(cr);
-        rounded_rect(cr, right_x, iy, right_w, top_h, 1.5);
-        cairo_stroke(cr);
-        cairo_new_path(cr);
-        rounded_rect(cr, right_x, bot_y, right_w, ih - top_h - gap, 1.5);
-        cairo_stroke(cr);
-    } else {
+    {
         double back = 2.0;
         cairo_new_path(cr);
         rounded_rect(cr, ix + back, iy, iw - back, ih - back, 1.5);
@@ -14731,10 +14706,12 @@ bar_draw(struct bar *b)
         double ly = bar_y + (bar_h - lsz) / 2.0;
         double lcx = lx + lsz / 2.0;
         double lcy = ly + lsz / 2.0;
+        int allwin_open = g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
+                          g_gpopup.focus_on_leave_idx >= 0;
 
         if (g_pointer.hover_tiling)
             draw_hover_circle(cr, lcx, lcy, lsz, 6);
-        draw_tiling_icon(cr, lx, ly, lsz, g_layout.tiling);
+        draw_tiling_icon(cr, lx, ly, lsz, allwin_open);
     }
 
     {
@@ -16670,6 +16647,18 @@ pinned_hit_test(double px, double py)
 }
 
 static int
+menu_scroll_area_hit_test(double px, double py)
+{
+    if (!g_bar.menu_open) return 0;
+    double mx = MENU_MARGIN_L;
+    double mh_body = g_bar.menu_height - PPADDING;
+    if (!in_rect(px, py, mx + POWER_COL_W, 0, MENU_WIDTH, mh_body)) return 0;
+    double list_top, list_bottom;
+    menu_list_area(mh_body, &list_top, &list_bottom);
+    return py >= list_top && py < list_bottom;
+}
+
+static int
 menu_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return -1;
@@ -17838,7 +17827,13 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (button == BTN_LEFT && on_bar_surface() &&
         tiling_icon_hit_test(g_pointer.x, g_pointer.y)) {
-        theme_send_line("jtlabwc", "tiling toggle\n");
+        if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
+            g_gpopup.focus_on_leave_idx >= 0) {
+            gpopup_close();
+        } else {
+            close_all_popups();
+            gpopup_open_jk_preview();
+        }
         render_request();
         return;
     }
@@ -18441,7 +18436,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
 
     int over_mid_pinned = on_menu_surface() && popup_coords_safe(t) &&
                            g_bar.menu_open && !g_ctx.open &&
-                           midpinned_hit_test(g_pointer.x, g_pointer.y) >= 0;
+                           midpinned_area_hit_test(g_pointer.x, g_pointer.y);
     if (over_mid_pinned) {
         int dir = delta < 0 ? -1 : 1;
         int old = g_bar.mid_scroll;
@@ -18455,7 +18450,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
 
     int over_menu = on_menu_surface() && popup_coords_safe(t) &&
                     g_bar.menu_open && !g_ctx.open &&
-                    menu_hit_test(g_pointer.x, g_pointer.y) >= 0;
+                    menu_scroll_area_hit_test(g_pointer.x, g_pointer.y);
     if (over_menu) {
         int dir = delta < 0 ? -1 : 1;
         int old = g_bar.menu_scroll;
