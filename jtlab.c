@@ -1876,9 +1876,29 @@ static void osk_x_anim_stop(void);
 static const struct wl_callback_listener frame_listener;
 static void bar_update_size(struct bar *b);
 static double popup_place_x(double anchor_x, double w, double edge);
+static int bar_y_offset(void);
+static void popup_reposition_bottom_anchored(void);
+
+/* Bottom-anchor a popup inside the shared flyout strip. The strip is sized to
+ * the tallest open panel (bar_y_offset()), so a small panel drawn at y=0 would
+ * float to the top of the screen whenever a taller panel (e.g. the full-height
+ * notification sheet, including while it is sliding closed) is also open.
+ * Anchoring to the strip bottom keeps it just above the bar. */
+static double
+popup_bottom_y(double h)
+{
+    int strip_h = bar_y_offset();
+    double y = (double)strip_h - h;
+    return y > 0.0 ? y : 0.0;
+}
+
 static void
 popup_size_changed(void)
 {
+    /* Reposition bottom-anchored popups before resizing the strip so their y
+     * stays valid if the strip height changes (e.g. when the notification
+     * sheet finishes closing and the strip shrinks back down). */
+    popup_reposition_bottom_anchored();
     /* A flyout opening or closing no longer resizes the bar -- only the strip
      * above it. The bar's own content is unaffected, so it only needs a repaint
      * when something else already asked for one. */
@@ -2681,7 +2701,6 @@ apps_free(void)
     if (g_wl.xkb_ctx) { xkb_context_unref(g_wl.xkb_ctx); g_wl.xkb_ctx = NULL; }
 }
 
-static int bar_y_offset(void);
 static cairo_surface_t *surface_from_pixbuf(GdkPixbuf *pb);
 static void panel_begin(cairo_t *cr, double x, double y, double w, double h,
                         double r, double sh_w, double sh_a, int inset_border);
@@ -2902,9 +2921,7 @@ struct transition {
     int pending_open;       /* a freshly created surface should ease in */
     int horizontal;         /* ease along x instead of y */
     double y, y_target;     /* offset, logical px (x when horizontal) */
-    double alpha, alpha_target;
-    double start_y;         /* values when the current run began */
-    double start_alpha;
+    double start_y;         /* value when the current run began */
     gint64 start_us;        /* monotonic start of the current run */
     cairo_surface_t *snapshot;  /* device-pixel frame being animated out */
     int snap_scale;
@@ -2949,7 +2966,6 @@ transition_advance(struct transition *t)
         (double)(g_get_monotonic_time() - t->start_us) / 1000000.0;
     double p = 1.0 - exp(-TRANS_RATE * elapsed);
     t->y = t->start_y + (t->y_target - t->start_y) * p;
-    t->alpha = t->start_alpha + (t->alpha_target - t->start_alpha) * p;
 }
 
 static gboolean
@@ -2958,10 +2974,8 @@ transition_tick(void *data)
     struct transition *t = data;
     transition_advance(t);
 
-    if (fabs(t->y_target - t->y) < 0.5 &&
-        fabs(t->alpha_target - t->alpha) < 0.01) {
+    if (fabs(t->y_target - t->y) < 0.5) {
         t->y = t->y_target;
-        t->alpha = t->alpha_target;
         t->src = NULL;
         t->active = 0;
         if (t->flag) *t->flag = 1;   /* draw the exact resting frame */
@@ -3001,7 +3015,6 @@ transition_cancel(struct transition *t)
     t->pending_open = 0;
     t->horizontal = 0;
     t->y = 0.0;
-    t->alpha = 1.0;
     t->done = NULL;
     if (t->flag) *t->flag = 1;
 }
@@ -3017,11 +3030,8 @@ transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
     t->horizontal = 0;
     t->active = 1;
     t->y = dist;
-    t->alpha = 0.0;
     t->y_target = 0.0;
-    t->alpha_target = 1.0;
     t->start_y = t->y;
-    t->start_alpha = t->alpha;
     t->start_us = g_get_monotonic_time();
     if (t->flag) *t->flag = 1;
     transition_start(t);
@@ -3044,11 +3054,8 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
     t->horizontal = 0;
     t->active = 1;
     t->y = 0.0;
-    t->alpha = 1.0;
     t->y_target = dist;
-    t->alpha_target = 0.0;
     t->start_y = t->y;
-    t->start_alpha = t->alpha;
     t->start_us = g_get_monotonic_time();
     if (t->flag) *t->flag = 1;
     transition_start(t);
@@ -3086,11 +3093,8 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->horizontal = 0;
     t->active = 1;
     t->y = 0.0;
-    t->alpha = 1.0;
     t->y_target = dist;
-    t->alpha_target = 0.0;
     t->start_y = t->y;
-    t->start_alpha = t->alpha;
     t->start_us = g_get_monotonic_time();
     if (t->flag) *t->flag = 1;
     transition_start(t);
@@ -3104,7 +3108,7 @@ static int
 transition_begin_frame(cairo_t *cr, struct transition *t)
 {
     transition_advance(t);
-    if (!t->active && fabs(t->y) < 1e-9 && t->alpha >= 1.0)
+    if (!t->active && fabs(t->y) < 1e-9)
         return 0;
     cairo_push_group(cr);
     if (t->horizontal)
@@ -3119,7 +3123,7 @@ transition_end_frame(cairo_t *cr, struct transition *t, int grouped)
 {
     if (!grouped) return;
     cairo_pop_group_to_source(cr);
-    cairo_paint_with_alpha(cr, t->alpha);
+    cairo_paint(cr);
 }
 
 /* Draw the captured frame for a closing transition (in device pixels). */
@@ -3134,7 +3138,7 @@ transition_draw_snapshot(cairo_t *cr, struct transition *t)
     cairo_set_source_surface(cr, t->snapshot,
                              t->horizontal ? t->y * scale : 0,
                              t->horizontal ? 0 : t->y * scale);
-    cairo_paint_with_alpha(cr, t->alpha);
+    cairo_paint(cr);
     cairo_restore(cr);
     return 1;
 }
@@ -3496,7 +3500,7 @@ tray_menu_layout(void)
     if (g_tm.tray_idx >= 0 && g_tm.tray_idx < g_sni.n_tray)
         ix = tray_icon_x(g_tm.tray_idx) + TRAY_ICON_SIZE / 2.0;
     g_tm.x = popup_place_x(ix, w, PPADDING);
-    g_tm.y = 0;
+    g_tm.y = popup_bottom_y(g_tm.height);
 }
 
 static void tray_menu_parse_one(GVariant *tuple, gint32 parent_id, int depth);
@@ -6032,7 +6036,6 @@ cpop_open(int app_idx, int window_idx, double x)
     if (g_cpop.n_items == 0) return;
 
     g_cpop.open = 1;
-    g_cpop.y = 0;
     cpop_clear_hover();
 
     double tw = 90;
@@ -6045,6 +6048,7 @@ cpop_open(int app_idx, int window_idx, double x)
     g_cpop.w = tw * 1.2;
     g_cpop.x = popup_place_x(x, g_cpop.w, PPADDING);
     g_cpop.h = PPADDING + MENU_PADDING * 2 + CTX_ROW_HEIGHT * g_cpop.n_items;
+    g_cpop.y = popup_bottom_y(g_cpop.h);
     popup_size_changed();
 }
 
@@ -6174,9 +6178,9 @@ volpop_recalc_layout(void)
     double yc = ctrl_y + VOL_ROW_H / 2.0;
 
     g_volpop.x = px;
-    g_volpop.y = 0;
     g_volpop.w = pw;
     g_volpop.h = body_h + PPADDING;
+    g_volpop.y = popup_bottom_y(g_volpop.h);
     g_volpop.tab_y = tab_y;
     g_volpop.list_y = list_y;
     g_volpop.mute_x = px + MENU_PADDING;
@@ -6734,9 +6738,9 @@ wspop_open(void)
     double pw = popup_panel_width();
     double icon_center = workspace_icon_x() + WS_ICON_SIZE / 2.0;
     g_wspop.x = popup_place_x(icon_center, pw, PPADDING);
-    g_wspop.y = 0;
     g_wspop.w = pw;
     g_wspop.h = wspop_body_h();
+    g_wspop.y = popup_bottom_y(wspop_height());
 
     popup_size_changed();
 }
@@ -7237,9 +7241,9 @@ calpop_open(void)
     double bell_left = show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE;
     double clock_cx = bell_left - TRAY_GAP - time_text_width() / 2.0;
     g_calpop.x = popup_place_x(clock_cx, pw, PPADDING);
-    g_calpop.y = 0;
     g_calpop.w = pw;
     g_calpop.h = ph;
+    g_calpop.y = popup_bottom_y(g_calpop.h);
     popup_size_changed();
 }
 
@@ -7346,6 +7350,26 @@ wxpop_height(void)
 }
 
 static void
+popup_reposition_bottom_anchored(void)
+{
+    if (g_tm.open)
+        g_tm.y = popup_bottom_y(g_tm.height);
+    if (g_volpop.open)
+        g_volpop.y = popup_bottom_y(g_volpop.h);
+    if (g_cpop.open)
+        g_cpop.y = popup_bottom_y(g_cpop.h);
+    if (g_wspop.open)
+        g_wspop.y = popup_bottom_y(wspop_height());
+    if (g_calpop.open)
+        g_calpop.y = popup_bottom_y(calpop_height());
+    if (g_wxpop.open)
+        g_wxpop.y = popup_bottom_y(wxpop_height());
+    /* g_gpopup positions itself dynamically (uses bar_y_offset() at draw/hit
+     * time) and g_wlp has its own wlp_reposition(). g_npop is intentionally
+     * top-anchored (full-height panel). */
+}
+
+static void
 wxpop_open(void)
 {
     g_wxpop.open = 1;
@@ -7354,9 +7378,9 @@ wxpop_open(void)
     double ph = wxpop_height();
     /* Centred on the weather item, then pulled inside the bar's edges. */
     g_wxpop.x = popup_place_x(wx_x() + wx_width() / 2.0, pw, PPADDING);
-    g_wxpop.y = 0;
     g_wxpop.w = pw;
     g_wxpop.h = ph;
+    g_wxpop.y = popup_bottom_y(g_wxpop.h);
     popup_size_changed();
 }
 
@@ -7438,11 +7462,6 @@ static PangoFontDescription *g_notif_fd;
 
 /* The sheet stays `open` while it slides out so the draw path keeps painting
  * live content, but it must not take input during that travel. */
-static int
-notifpop_input_open(void)
-{
-    return g_npop.open && !g_npop.closing;
-}
 
 /* ---------------------------------------------------------------------------
  * Wallpaper browser popup
@@ -14492,7 +14511,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         wlp_draw(cr, pl);
         if (wlp_animate) {
             cairo_pop_group_to_source(cr);
-            cairo_paint_with_alpha(cr, g_wlp_trans.alpha);
+            cairo_paint(cr);
             cairo_restore(cr);
         }
     }
@@ -16117,17 +16136,14 @@ flyout_update_size(struct bar *b)
                 transition_begin_open(&g_fly_trans, (double)h, &b->fly_needs_render);
         } else {
             /* The strip has to resize before the new content can be drawn.
-             * Show one transparent frame so the old content disappears
-             * immediately, then ease in from the configure -- otherwise the new
-             * popup flashes in at full opacity and *then* animates. */
+             * Park the content off-screen until the resize configure starts the
+             * real ease-in, so the old content disappears immediately instead
+             * of flashing in at full opacity and then animating. */
             g_fly_trans.y = (double)h;
-            g_fly_trans.alpha = 0.0;
-            /* Hold the transparent frame still until the resize configure
-             * starts the real ease-in; target == start keeps advance a no-op. */
+            /* Hold the frame still until the resize configure starts the real
+             * ease-in; target == start keeps advance a no-op. */
             g_fly_trans.y_target = (double)h;
-            g_fly_trans.alpha_target = 0.0;
             g_fly_trans.start_y = (double)h;
-            g_fly_trans.start_alpha = 0.0;
             g_fly_trans.start_us = g_get_monotonic_time();
             g_fly_trans.active = 1;
             g_fly_trans.pending_open = 1;
@@ -16410,7 +16426,10 @@ close_sibling_popups_keep_osk(void)
     volpop_close();
     tray_menu_close();
     wspop_close();
-    notifpop_close();
+    /* Close immediately (no slide animation) so a popup opened in the same
+     * action doesn't coexist with a still-closing full-height notification
+     * sheet, which would otherwise keep the shared flyout strip at full height. */
+    notifpop_close_now();
     calpop_close();
     wxpop_close();
     wlp_close();
