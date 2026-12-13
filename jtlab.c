@@ -6849,7 +6849,7 @@ blue_set_from_x(double px)
     g_nl.pct = np;
     if (g_nl.on)
         blue_apply();
-    render_request();
+    g_bar.fly_needs_render = 1;
 }
 
 static void
@@ -6863,7 +6863,7 @@ blue_scroll(int d)
     if (g_nl.on)
         blue_apply();
     blue_save();
-    render_request();
+    g_bar.fly_needs_render = 1;
 }
 
 static int
@@ -16853,6 +16853,10 @@ struct bar_hover_ent {
     int (*hit)(double x, double y);
 };
 
+/* bar_hover_refresh() spans two surfaces; report which one changed so callers
+ * can repaint only that surface instead of the whole bar + flyout. */
+enum { HOVER_BAR = 1, HOVER_FLY = 2 };
+
 static int
 cpop_hover_refresh(int on_bar)
 {
@@ -17074,7 +17078,7 @@ bar_hover_refresh(int on_bar, int on_fly)
         int v = on_fly ? fly_tbl[i].hit(g_pointer.x, g_pointer.y) : fly_tbl[i].def;
         if (*fly_tbl[i].field != v) {
             *fly_tbl[i].field = v;
-            changed = 1;
+            changed |= HOVER_FLY;
         }
     }
     for (size_t i = 0; i < sizeof(bar_tbl) / sizeof(bar_tbl[0]); i++) {
@@ -17083,7 +17087,7 @@ bar_hover_refresh(int on_bar, int on_fly)
             v = g_pointer.bar_drag_idx;
         if (*bar_tbl[i].field != v) {
             *bar_tbl[i].field = v;
-            changed = 1;
+            changed |= HOVER_BAR;
         }
     }
     {
@@ -17127,33 +17131,35 @@ pointer_refresh_hover(void)
     int on_fly = on_flyout_surface();
     int on_menu = on_menu_surface();
     int on_osk = on_osk_surface();
-    int changed = 0;
+    int bar_changed = 0, fly_changed = 0, menu_changed = 0, osk_changed = 0;
 
-    changed |= cpop_hover_refresh(on_fly);
-    changed |= gpopup_hover_refresh(on_fly);
-    changed |= volpop_hover_refresh(on_fly);
-    changed |= tm_hover_refresh(on_fly);
-    changed |= notifpop_hover_refresh(on_fly);
+    fly_changed |= cpop_hover_refresh(on_fly);
+    fly_changed |= gpopup_hover_refresh(on_fly);
+    fly_changed |= volpop_hover_refresh(on_fly);
+    fly_changed |= tm_hover_refresh(on_fly);
+    fly_changed |= notifpop_hover_refresh(on_fly);
     {
         int old = g_wlp.hover_idx;
         g_wlp.hover_idx = (g_wlp.open && !g_wlp.closing && on_fly)
             ? wlp_hit_test(g_pointer.x, g_pointer.y) : -1;
-        if (old != g_wlp.hover_idx) changed = 1;
+        if (old != g_wlp.hover_idx) fly_changed = 1;
         int oldp = g_wlp.hover_power;
         g_wlp.hover_power = (g_wlp.open && !g_wlp.closing && on_fly)
             ? wlp_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
-        if (oldp != g_wlp.hover_power) changed = 1;
+        if (oldp != g_wlp.hover_power) fly_changed = 1;
     }
-    changed |= ctx_hover_refresh(on_menu);
-    changed |= menu_hover_refresh(on_menu);
-    changed |= osk_hover_refresh(on_osk);
-    changed |= bar_hover_refresh(on_bar, on_fly);
+    menu_changed |= ctx_hover_refresh(on_menu);
+    menu_changed |= menu_hover_refresh(on_menu);
+    osk_changed |= osk_hover_refresh(on_osk);
+    {
+        int barfly = bar_hover_refresh(on_bar, on_fly);
+        bar_changed |= (barfly & HOVER_BAR) != 0;
+        fly_changed |= (barfly & HOVER_FLY) != 0;
+    }
     if (g_nl.dragging)
         blue_set_from_x(g_pointer.x);
-    if (g_gpopup.scroll_drag) {
+    if (g_gpopup.scroll_drag)
         gpopup_scrollbar_set_from_x(g_pointer.x, g_gpopup.scroll_drag_off);
-        changed = 1;
-    }
 
 #ifdef JTLAB_DEBUG
     if (trace_on()) {
@@ -17174,8 +17180,14 @@ pointer_refresh_hover(void)
     }
 #endif
 
-    if (changed)
-        render_request();
+    if (bar_changed)
+        g_bar.needs_render = 1;
+    if (fly_changed)
+        g_bar.fly_needs_render = 1;
+    if (menu_changed && g_bar.menu_open)
+        g_bar.menu_needs_render = 1;
+    if (osk_changed && g_bar.osk_popup)
+        g_bar.osk_needs_render = 1;
 }
 
 static void
