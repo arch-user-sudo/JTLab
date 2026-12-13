@@ -11839,6 +11839,8 @@ mpris_fetch_meta(GObject *src, GAsyncResult *res, gpointer data)
             g_variant_unref(v);
             if (strcmp(url, g_app.art_url) != 0) {
                 snprintf(g_app.art_url, sizeof(g_app.art_url), "%s", url);
+                /* Clear previous album art from RAM immediately when a new one arrives */
+                art_clear();
                 if (strncmp(url, "http://", 7) == 0 ||
                     strncmp(url, "https://", 8) == 0) {
                     char good[512];
@@ -11932,6 +11934,11 @@ mpris_list_names_cb(GObject *src, GAsyncResult *res, gpointer data)
             if (strstr(name, ".mpd") || strstr(name, ".playerctld")) {
                 snprintf(pick, sizeof(pick), "%s", name);
                 g_variant_unref(s);
+                /* unref remaining */
+                for (gsize j = i + 1; j < n; j++) {
+                    GVariant *sj = g_variant_get_child_value(names, j);
+                    g_variant_unref(sj);
+                }
                 break;
             }
             if (!pick[0]) snprintf(pick, sizeof(pick), "%s", name);
