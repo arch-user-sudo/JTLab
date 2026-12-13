@@ -5878,7 +5878,10 @@ gpopup_select_next(void)
 {
     if (!g_gpopup.open || g_gpopup.focus_on_leave_idx < 0) {
         gpopup_open_jk_preview();
-        return;
+        if (!g_gpopup.open || g_gpopup.focus_on_leave_idx < 0)
+            return;
+        /* The preview just opened on the current window; advance once so the
+         * first key press actually moves focus to the next window. */
     }
     if (g_gpopup.n_windows <= 0) return;
     int next = g_gpopup.hover_idx + 1;
@@ -5886,7 +5889,6 @@ gpopup_select_next(void)
     g_gpopup.hover_idx = next;
     g_gpopup.hover_close = -1;
     gpopup_scroll_to(next);
-    popup_size_changed();
     render_request();
 }
 
@@ -5895,7 +5897,10 @@ gpopup_select_prev(void)
 {
     if (!g_gpopup.open || g_gpopup.focus_on_leave_idx < 0) {
         gpopup_open_jk_preview();
-        return;
+        if (!g_gpopup.open || g_gpopup.focus_on_leave_idx < 0)
+            return;
+        /* The preview just opened on the current window; advance once so the
+         * first key press actually moves focus to the previous window. */
     }
     if (g_gpopup.n_windows <= 0) return;
     int prev = g_gpopup.hover_idx - 1;
@@ -5903,7 +5908,6 @@ gpopup_select_prev(void)
     g_gpopup.hover_idx = prev;
     g_gpopup.hover_close = -1;
     gpopup_scroll_to(prev);
-    popup_size_changed();
     render_request();
 }
 
