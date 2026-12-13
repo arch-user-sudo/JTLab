@@ -633,6 +633,23 @@ layout_set_font_size(PangoLayout *pl, double pt)
     pango_font_description_free(fd);
 }
 
+/* Cached Pango description, rebuilt whenever the configured family changes.
+ * The caller owns the two static slots that hold the description and the font
+ * generation it was built from. */
+static PangoFontDescription *
+cached_font(PangoFontDescription **slot, unsigned *gen, double pt)
+{
+    if (*gen != g_font_gen) {
+        if (*slot)
+            pango_font_description_free(*slot);
+        *slot = NULL;
+        *gen = g_font_gen;
+    }
+    if (!*slot)
+        *slot = font_desc_new(pt);
+    return *slot;
+}
+
 /* Explicit Pango font options override anything derived from the target
  * surface, so every glyph renders without antialiasing. */
 static void
@@ -7166,35 +7183,17 @@ static struct cal_popup g_calpop = { 0 };
 static PangoFontDescription *
 cal_day_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(SYS_FONT_SIZE);
-    }
-    return fd;
+    return cached_font(&fd, &gen, SYS_FONT_SIZE);
 }
 
 static PangoFontDescription *
 cal_small_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(SYS_FONT_SMALL);
-    }
-    return fd;
+    return cached_font(&fd, &gen, SYS_FONT_SMALL);
 }
 
 static int
@@ -7317,52 +7316,25 @@ static struct osk_state g_osk = { .hover_key = -1, .press_key = -1,
 static PangoFontDescription *
 wx_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(WX_FONT_SIZE);
-    }
-    return fd;
+    return cached_font(&fd, &gen, WX_FONT_SIZE);
 }
 
 static PangoFontDescription *
 wx_head_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(WX_FONT_HEAD);
-    }
-    return fd;
+    return cached_font(&fd, &gen, WX_FONT_HEAD);
 }
 
 static PangoFontDescription *
 wx_small_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(WX_FONT_SMALL);
-    }
-    return fd;
+    return cached_font(&fd, &gen, WX_FONT_SMALL);
 }
 
 /* Fixed row count, so the popup does not resize the layer surface as data
@@ -7600,18 +7572,9 @@ notif_store_load(void)
 static PangoFontDescription *
 clock_font(void)
 {
-    static PangoFontDescription *fd = NULL;
+    static PangoFontDescription *fd;
     static unsigned gen;
-    if (gen != g_font_gen) {
-        if (fd)
-            pango_font_description_free(fd);
-        fd = NULL;
-        gen = g_font_gen;
-    }
-    if (!fd) {
-        fd = font_desc_new(FONT_SIZE);
-    }
-    return fd;
+    return cached_font(&fd, &gen, FONT_SIZE);
 }
 
 static double
@@ -7862,14 +7825,11 @@ static struct scroll_anim notif_anim;
 
 static void wlp_finish_close(void);
 
-/* Close the sheet immediately, tearing down the popup surface with it. The
- * action buttons use this before handing control to another app so the popup
- * grab is gone by the time that app is activated; otherwise the compositor
- * restores focus to whatever was topmost when the grab finally ends. */
+/* Shared teardown for the notification sheet: drop any running scroll/slide,
+ * reset the hover targets and let the wallpaper picker re-anchor. */
 static void
-notifpop_close_now(void)
+notifpop_clear_state(void)
 {
-    if (!g_npop.open) return;
     scroll_anim_cancel(&notif_anim);
     g_npop.scroll = g_npop.target_scroll;
     g_npop_slide_pending = 0;
@@ -7885,6 +7845,17 @@ notifpop_close_now(void)
     g_npop.hover_night = 0;
     g_npop.hover_night_toggle = 0;
     wlp_reposition();
+}
+
+/* Close the sheet immediately, tearing down the popup surface with it. The
+ * action buttons use this before handing control to another app so the popup
+ * grab is gone by the time that app is activated; otherwise the compositor
+ * restores focus to whatever was topmost when the grab finally ends. */
+static void
+notifpop_close_now(void)
+{
+    if (!g_npop.open) return;
+    notifpop_clear_state();
     /* The picker may be up on top of the sheet; drop it along with the strip
      * so its state cannot outlive the surface we are about to destroy. */
     g_fly_skip_close = 1;
@@ -7900,21 +7871,7 @@ static void
 notifpop_close(void)
 {
     if (!g_npop.open) return;
-    scroll_anim_cancel(&notif_anim);
-    g_npop.scroll = g_npop.target_scroll;
-    g_npop_slide_pending = 0;
-    transition_cancel(&g_npop_trans);
-    g_npop.open = 0;
-    g_nl.visible = 0;
-    g_nl.dragging = 0;
-    g_npop.hover_row = -1;
-    g_npop.hover_trash = 0;
-    g_npop.hover_clear = 0;
-    g_npop.hover_ctrl = -1;
-    g_npop.hover_action = -1;
-    g_npop.hover_night = 0;
-    g_npop.hover_night_toggle = 0;
-    wlp_reposition();
+    notifpop_clear_state();
     /* The compositor already unmapped the strip; popup_done will destroy it,
      * so do not ask for a resize/reposition of a dismissed popup. */
     if (g_bar.fly_dismissed)
@@ -9810,6 +9767,34 @@ theme_hsl_to_rgb(double h, double s, double l)
 #define THEME_SAMPLE 64
 #define THEME_HUE_BINS 36
 
+struct theme_hsv {
+    double h, s, v;
+};
+
+/* Decode one sample pixel into HSV, skipping transparent and washed-out tones
+ * so both histogram passes agree on what counts. */
+static int
+theme_pixel_hsv(const unsigned char *p, struct theme_hsv *out)
+{
+    unsigned px;
+    memcpy(&px, p, sizeof(px));
+    if ((px >> 24) < 128)
+        return 0;
+    double r = ((px >> 16) & 0xFF) / 255.0;
+    double g = ((px >> 8) & 0xFF) / 255.0;
+    double b = (px & 0xFF) / 255.0;
+    double max = fmax(r, fmax(g, b));
+    double min = fmin(r, fmin(g, b));
+    double v = max;
+    double s = max > 0.0 ? (max - min) / max : 0.0;
+    if (v < 0.08 || v > 0.96 || s < 0.08)
+        return 0;
+    out->h = theme_rgb_hue(r, g, b, max, min);
+    out->s = s;
+    out->v = v;
+    return 1;
+}
+
 static int
 theme_accent_from_surface(cairo_surface_t *wall, unsigned *out)
 {
@@ -9842,27 +9827,14 @@ theme_accent_from_surface(cairo_surface_t *wall, unsigned *out)
 
     for (int y = 0; y < THEME_SAMPLE; y++) {
         for (int x = 0; x < THEME_SAMPLE; x++) {
-            unsigned px;
-            memcpy(&px, data + y * stride + x * 4, sizeof(px));
-            unsigned a = px >> 24;
-            if (a < 128)
+            struct theme_hsv c;
+            if (!theme_pixel_hsv(data + y * stride + x * 4, &c))
                 continue;
-            double r = ((px >> 16) & 0xFF) / 255.0;
-            double g = ((px >> 8) & 0xFF) / 255.0;
-            double b = (px & 0xFF) / 255.0;
-            double max = fmax(r, fmax(g, b));
-            double min = fmin(r, fmin(g, b));
-            double d = max - min;
-            double v = max;
-            double s = max > 0.0 ? d / max : 0.0;
-            if (v < 0.08 || v > 0.96 || s < 0.08)
-                continue;
-            double hue = theme_rgb_hue(r, g, b, max, min);
-            double mid = 1.0 - fabs(v - 0.55) / 0.60;
+            double mid = 1.0 - fabs(c.v - 0.55) / 0.60;
             if (mid < 0.15)
                 mid = 0.15;
-            double weight = (s * s + 0.02) * mid;
-            int bin = (int)(hue / (360.0 / THEME_HUE_BINS));
+            double weight = (c.s * c.s + 0.02) * mid;
+            int bin = (int)(c.h / (360.0 / THEME_HUE_BINS));
             if (bin < 0)
                 bin = 0;
             if (bin >= THEME_HUE_BINS)
@@ -9888,35 +9860,22 @@ theme_accent_from_surface(cairo_surface_t *wall, unsigned *out)
     double sum_sin = 0.0, sum_cos = 0.0;
     for (int y = 0; y < THEME_SAMPLE; y++) {
         for (int x = 0; x < THEME_SAMPLE; x++) {
-            unsigned px;
-            memcpy(&px, data + y * stride + x * 4, sizeof(px));
-            unsigned a = px >> 24;
-            if (a < 128)
+            struct theme_hsv c;
+            if (!theme_pixel_hsv(data + y * stride + x * 4, &c))
                 continue;
-            double r = ((px >> 16) & 0xFF) / 255.0;
-            double g = ((px >> 8) & 0xFF) / 255.0;
-            double b = (px & 0xFF) / 255.0;
-            double max = fmax(r, fmax(g, b));
-            double min = fmin(r, fmin(g, b));
-            double d = max - min;
-            double v = max;
-            double s = max > 0.0 ? d / max : 0.0;
-            if (v < 0.08 || v > 0.96 || s < 0.08)
-                continue;
-            double hue = theme_rgb_hue(r, g, b, max, min);
-            double diff = fabs(hue - center);
+            double diff = fabs(c.h - center);
             if (diff > 180.0)
                 diff = 360.0 - diff;
             if (diff > 180.0 / THEME_HUE_BINS)
                 continue;
-            double mid = 1.0 - fabs(v - 0.55) / 0.60;
+            double mid = 1.0 - fabs(c.v - 0.55) / 0.60;
             if (mid < 0.15)
                 mid = 0.15;
-            double weight = (s * s + 0.02) * mid;
-            double rad = hue * (M_PI / 180.0);
+            double weight = (c.s * c.s + 0.02) * mid;
+            double rad = c.h * (M_PI / 180.0);
             sum_w += weight;
-            sum_s += s * weight;
-            sum_v += v * weight;
+            sum_s += c.s * weight;
+            sum_v += c.v * weight;
             sum_sin += sin(rad) * weight;
             sum_cos += cos(rad) * weight;
         }
@@ -13525,6 +13484,29 @@ night_light_draw(cairo_t *cr)
                   PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_RIGHT);
 }
 
+/* Close "x" affordance used by both the preview cards and the compact rows. */
+static void
+draw_close_button(cairo_t *cr, double xc, double yc, int hovered)
+{
+    if (hovered) {
+        cairo_set_source_rgba(cr, 0.85, 0.2, 0.2, 0.9);
+        cairo_new_path(cr);
+        cairo_arc(cr, xc, yc, 8, 0, 2 * M_PI);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
+    } else {
+        cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), 0.55);
+    }
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, xc - 3, yc - 3);
+    cairo_line_to(cr, xc + 3, yc + 3);
+    cairo_stroke(cr);
+    cairo_move_to(cr, xc + 3, yc - 3);
+    cairo_line_to(cr, xc - 3, yc + 3);
+    cairo_stroke(cr);
+}
+
 /* The flyouts that hang off the top of the bar. They live on their own layer
  * surface rather than being stacked into the bar's buffer, so opening one no
  * longer reallocates the bar or makes it repaint. They normally close their
@@ -13616,23 +13598,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                 /* Close button */
                 double xc = card_x + GPOPUP_PREVIEW_CARD_W - 14;
                 double yc = card_y + 12;
-                if (g_gpopup.hover_close == i) {
-                    cairo_set_source_rgba(cr, 0.85, 0.2, 0.2, 0.9);
-                    cairo_new_path(cr);
-                    cairo_arc(cr, xc, yc, 8, 0, 2 * M_PI);
-                    cairo_fill(cr);
-                    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-                } else {
-                    cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), 0.55);
-                }
-                cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-                cairo_set_line_width(cr, 1.5);
-                cairo_move_to(cr, xc - 3, yc - 3);
-                cairo_line_to(cr, xc + 3, yc + 3);
-                cairo_stroke(cr);
-                cairo_move_to(cr, xc + 3, yc - 3);
-                cairo_line_to(cr, xc - 3, yc + 3);
-                cairo_stroke(cr);
+                draw_close_button(cr, xc, yc, g_gpopup.hover_close == i);
 
                 {
                     int is_active = (tl_idx >= 0 && tl_idx < g_n_toplevels &&
@@ -13705,23 +13671,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                                   text_x, row_y, MENU_ROW_HEIGHT,
                                   COLOR(MENU_FG_HEX), 1.0,
                                   max_text_w, 1);
-                if (g_gpopup.hover_close == i) {
-                    cairo_set_source_rgba(cr, 0.85, 0.2, 0.2, 0.9);
-                    cairo_new_path(cr);
-                    cairo_arc(cr, xc, yc, 8, 0, 2 * M_PI);
-                    cairo_fill(cr);
-                    cairo_set_source_rgba(cr, 1.0, 1.0, 1.0, 1.0);
-                } else {
-                    cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), 0.55);
-                }
-                cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-                cairo_set_line_width(cr, 1.5);
-                cairo_move_to(cr, xc - 3, yc - 3);
-                cairo_line_to(cr, xc + 3, yc + 3);
-                cairo_stroke(cr);
-                cairo_move_to(cr, xc + 3, yc - 3);
-                cairo_line_to(cr, xc - 3, yc + 3);
-                cairo_stroke(cr);
+                draw_close_button(cr, xc, yc, g_gpopup.hover_close == i);
             }
         }
 
