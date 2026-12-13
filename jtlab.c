@@ -7411,6 +7411,7 @@ static uint32_t g_next_notif_id;
 
 struct notif_popup {
     int open;
+    int closing;            /* sliding out; state is kept until the slide ends */
     double x, y;
     double w, h;
     double list_y, list_h;
@@ -7434,6 +7435,14 @@ struct notif_popup {
 
 static struct notif_popup g_npop = { 0 };
 static PangoFontDescription *g_notif_fd;
+
+/* The sheet stays `open` while it slides out so the draw path keeps painting
+ * live content, but it must not take input during that travel. */
+static int
+notifpop_input_open(void)
+{
+    return g_npop.open && !g_npop.closing;
+}
 
 /* ---------------------------------------------------------------------------
  * Wallpaper browser popup
@@ -7809,6 +7818,8 @@ notif_slide_kick(void)
 static void
 notifpop_open(void)
 {
+    transition_cancel(&g_npop_trans);
+    g_npop.closing = 0;
     g_npop.open = 1;
     for (int i = 0; i < g_n_notifs; i++)
         g_notifs[i].unread = 0;
@@ -7835,6 +7846,7 @@ notifpop_clear_state(void)
     g_npop_slide_pending = 0;
     transition_cancel(&g_npop_trans);
     g_npop.open = 0;
+    g_npop.closing = 0;
     g_nl.visible = 0;
     g_nl.dragging = 0;
     g_npop.hover_row = -1;
@@ -7868,19 +7880,54 @@ notifpop_close_now(void)
 }
 
 static void
-notifpop_close(void)
+notifpop_close_done(void)
 {
     if (!g_npop.open) return;
     notifpop_clear_state();
-    /* The compositor already unmapped the strip; popup_done will destroy it,
-     * so do not ask for a resize/reposition of a dismissed popup. */
     if (g_bar.fly_dismissed)
         return;
-    /* Let flyout_update_size know the sheet leaving the strip is the
-     * notification panel, so it eases back out to the right. */
-    g_fly_close_horizontal = 1;
+    /* The sheet already slid off-screen; drop the strip without a second
+     * flyout fade/slide animation. */
+    g_fly_skip_close = 1;
     popup_size_changed();
-    g_fly_close_horizontal = 0;
+    g_fly_skip_close = 0;
+}
+
+static void
+notifpop_close(void)
+{
+    if (!g_npop.open || g_npop.closing) return;
+    /* The compositor already unmapped the strip, or there is no live surface
+     * to animate; tear down immediately. */
+    if (g_bar.fly_dismissed || !g_bar.fly_popup || !g_bar.fly_surf_configured) {
+        notifpop_clear_state();
+        return;
+    }
+
+    scroll_anim_cancel(&notif_anim);
+    g_npop.scroll = g_npop.target_scroll;
+    g_npop_slide_pending = 0;
+    g_nl.visible = 0;
+    g_nl.dragging = 0;
+    g_npop.hover_row = -1;
+    g_npop.hover_trash = 0;
+    g_npop.hover_clear = 0;
+    g_npop.hover_ctrl = -1;
+    g_npop.hover_action = -1;
+    g_npop.hover_night = 0;
+    g_npop.hover_night_toggle = 0;
+    wlp_reposition();
+
+    double dist = g_bar.width - g_npop.x;
+    if (dist < 1.0) dist = g_npop.w;
+
+    /* Slide the sheet back out to the right using the same horizontal
+     * transition as opening, without fading the content. */
+    g_npop.closing = 1;
+    transition_begin_hide(&g_npop_trans, dist, &g_bar.fly_needs_render,
+                          notifpop_close_done);
+    g_npop_trans.horizontal = 1;
+    g_bar.fly_needs_render = 1;
 }
 
 static int
@@ -17820,7 +17867,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (button == BTN_LEFT && on_bar_surface() &&
         bell_hit_test(g_pointer.x, g_pointer.y)) {
-        if (g_npop.open) {
+        if (g_npop.open && !g_npop.closing) {
             notifpop_close();
         } else {
             close_all_popups();
