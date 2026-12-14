@@ -9709,6 +9709,9 @@ bg_paint_output(struct output_entry *o, cairo_surface_t *wall)
         o->bg_dirty = 1;
         return;
     }
+    /* Actually painting now: any earlier deferral is satisfied, and the
+     * caller may cache these pixels (see bg_cache_save). */
+    o->bg_dirty = 0;
     cairo_t *cr = o->bg_cr;
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -9814,6 +9817,20 @@ bg_paint_from_cache(struct output_entry *o, const char *src)
     close(fd);
     if (!dst || got != need) return 0;
 
+    /* An all-zero entry is a poisoned cache: a deferred paint once saved
+     * the cleared buffer over a real wallpaper (see bg_cache_save), and
+     * mtime freshness alone keeps trusting it. Drop it and let the caller
+     * decode the source instead. */
+    int all_zero = 1;
+    for (size_t i = 0; i < need; i++) {
+        if (dst[i]) { all_zero = 0; break; }
+    }
+    if (all_zero) {
+        unlink(cpath);
+        return 0;
+    }
+
+    o->bg_dirty = 0;
     cairo_surface_mark_dirty(o->bg_cairo);
     bg_commit(o);
     return 1;
@@ -9825,7 +9842,12 @@ static void
 bg_cache_save(struct output_entry *o, const char *src)
 {
     struct stat st;
-    if (!o->bg_cairo || !o->bg_configured || !src || !src[0] ||
+    /* A deferred paint (bg_dirty) means the cairo buffer still holds the
+     * previous image -- possibly the cleared buffer right after bg_alloc.
+     * Saving it under the new source's key poisons that cache entry with
+     * black/stale pixels, which mtime freshness then trusts forever. The
+     * deferred repaint on frame-done saves again with correct pixels. */
+    if (!o->bg_cairo || !o->bg_configured || !src || !src[0] || o->bg_dirty ||
         stat(src, &st) != 0)
         return;
 
