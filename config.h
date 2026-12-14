@@ -12,6 +12,13 @@
 /* Bar configuration */
 #define BAR_HEIGHT      32
 
+/* Fullscreen autohide (Windows-style): height of the invisible OVERLAY strip
+ * along the bottom edge, hovering which reveals the bar over a fullscreen
+ * window, and how long the pointer must stay off the bar and its popups
+ * before the bar drops back under the fullscreen window. */
+#define FS_STRIP_HEIGHT 2
+#define FS_HIDE_DELAY_MS 400
+
 /* Font */
 #define FONT_FAMILY     "Monospace"
 #define FONT_SIZE       14.0

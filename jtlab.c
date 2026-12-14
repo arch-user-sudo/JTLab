@@ -62,6 +62,7 @@ static struct {
     struct wl_data_device_manager *data_device_mgr;
     struct wl_data_device *data_device;
     struct zwlr_layer_shell_v1 *layer_shell;
+    uint32_t layer_shell_version;
     struct xdg_wm_base *xdg_wm_base;
     struct zwlr_foreign_toplevel_manager_v1 *toplevel_mgr;
     struct ext_workspace_manager_v1 *ext_ws_mgr;
@@ -179,6 +180,7 @@ struct toplevel_entry {
     char *title;
     cairo_surface_t *icon;
     int activated;
+    int fullscreen;
     /* No Wayland protocol exposes focus history. Stamp every 0->1 activation
      * transition with a monotonic counter so the preview panel can order by
      * last focus. Zero means the window has never been seen focused. */
@@ -277,6 +279,19 @@ struct bar {
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer_surface;
     int width, height, scale, configured;
+
+    /* Fullscreen autohide: while a toplevel is fullscreen the compositor
+     * hides the TOP layer the bar normally lives on. An invisible OVERLAY
+     * strip at the bottom edge (fs_strip_*) catches the pointer first;
+     * hovering it promotes the bar to OVERLAY above the fullscreen window
+     * (fs_revealed) until the pointer leaves the bar and its popups. */
+    int fs_any;
+    int fs_revealed;
+    guint fs_hide_timer;
+    struct wl_surface *fs_strip_surface;
+    struct zwlr_layer_surface_v1 *fs_strip_layer;
+    struct shm_pool fs_strip_pool;
+    int fs_strip_width, fs_strip_height, fs_strip_scale, fs_strip_configured;
     struct shm_pool pool;
     cairo_surface_t *cairo;
     cairo_t *cr;
@@ -1881,6 +1896,11 @@ popup_size_changed(void)
 }
 static void menu_close(struct bar *b);
 static void menu_toggle_ctl(void);
+/* Fullscreen autohide (defined with the pointer handlers below): opening
+ * the launcher over a fullscreen window also reveals the bar above it,
+ * and closing the launcher lets the bar hide again. */
+static void fs_reveal_bar(void);
+static void fs_hide_schedule(void);
 static void ctx_close(void);
 static int menu_hit_test(double px, double py);
 static int pinned_running(int pinned_idx);
@@ -15803,6 +15823,9 @@ flyout_surface_destroy(struct bar *b)
     b->fly_cfg_height = 0;
     b->fly_grabbed = 0;
     flyout_surface_free(b);
+    /* Strip gone: if the bar was revealed over fullscreen for a flyout,
+     * start hiding it again (the timer rechecks the other popups). */
+    fs_hide_schedule();
 }
 
 static void
@@ -16078,6 +16101,11 @@ osk_surface_create(struct bar *b)
     int h = (int)g_osk.h;
     if (w <= 0 || h <= 0) return;
 
+    /* Keyboard spawned over a fullscreen window: reveal the bar with it,
+     * like every other popup surface. */
+    if (b->fs_any)
+        fs_reveal_bar();
+
     struct wl_surface *surf = wl_compositor_create_surface(g_wl.compositor);
     if (!surf) return;
     b->osk_surface = surf;
@@ -16133,6 +16161,8 @@ osk_surface_destroy(struct bar *b)
     b->osk_cfg_width = 0;
     b->osk_cfg_height = 0;
     osk_surface_free(b);
+    /* Keyboard gone: hide a bar revealed over fullscreen for it. */
+    fs_hide_schedule();
 }
 
 static void
@@ -16251,6 +16281,13 @@ flyout_update_size(struct bar *b)
         if (b->fly_popup) flyout_surface_destroy(b);
         return;
     }
+
+    /* Something is open on the strip (h > 0 above): a flyout, the group
+     * popup, or the Super+J/K all-windows preview. Over a fullscreen
+     * window, reveal the bar with it instead of leaving it hidden under
+     * the app -- this is the one path every flyout spawn comes through. */
+    if (b->fs_any)
+        fs_reveal_bar();
 
     /* A new popup is taking over the strip -- either replacing one that was
      * still easing out, or a second switch landing before the previous resize
@@ -16532,6 +16569,7 @@ menu_close(struct bar *b)
     if (b->menu_dismissed) {
         menu_surface_destroy(b);
         bar_update_size(b);
+        fs_hide_schedule();    /* bar revealed for the menu: hide it again */
         return;
     }
 
@@ -16548,6 +16586,10 @@ menu_close(struct bar *b)
     if (!animating)
         menu_surface_destroy(b);
     bar_update_size(b);
+    /* If the bar was revealed over fullscreen just for this menu, the
+     * timer drops it back once the pointer is off the bar too (it
+     * rechecks popup/pointer state at fire time). */
+    fs_hide_schedule();
 }
 
 static void
@@ -16641,6 +16683,11 @@ menu_open(struct bar *b)
     osk_menu_layout_changed();
     sys_stats_refresh();
     mpris_refresh();
+    /* Launched over a fullscreen window (e.g. the keybind toggle, with no
+     * bottom-edge hover first): bring the full bar up on OVERLAY with the
+     * menu instead of leaving it hidden under the fullscreen app. */
+    if (b->fs_any)
+        fs_reveal_bar();
     menu_surface_create(b);
     /* If the popup survived the cancel, reposition it to the new height;
      * menu_surface_create() early-returns when it exists. */
@@ -17057,6 +17104,267 @@ on_osk_surface(void)
     return g_bar.osk_surface && g_pointer.enter_surface == g_bar.osk_surface;
 }
 
+/* Fullscreen autohide (see struct bar). jtlabwc disables the TOP layer
+ * under a fullscreen window, so the bar promotes itself to OVERLAY -- which
+ * the compositor never hides -- while the pointer is at the bottom edge,
+ * and drops back to TOP (invisible again) once the pointer leaves. The
+ * 2px OVERLAY strip is what receives that first hover, since a hidden TOP
+ * surface is neither rendered nor hit-testable. */
+/* Popups above the bar, or a drag in progress on it: the revealed bar
+ * must stay put until these clear. */
+static int
+fs_must_stay_visible(void)
+{
+    return g_bar.menu_open || g_menu_trans.closing || g_bar.fly_popup ||
+           g_bar.osk_popup || g_ctx.open || g_pointer.bar_drag_idx >= 0 ||
+           g_pointer.mid_drag_idx >= 0;
+}
+
+static int
+fs_pointer_on_own_surfaces(void)
+{
+    if (on_bar_surface() || on_flyout_surface() || on_menu_surface() ||
+        on_osk_surface())
+        return 1;
+    return g_bar.fs_strip_surface &&
+           g_pointer.enter_surface == g_bar.fs_strip_surface;
+}
+
+static void
+fs_hide_cancel(void)
+{
+    if (!g_bar.fs_hide_timer)
+        return;
+    GSource *s = g_sni.glib_ctx ?
+        g_main_context_find_source_by_id(g_sni.glib_ctx, g_bar.fs_hide_timer) : NULL;
+    if (s)
+        g_source_destroy(s);
+    g_bar.fs_hide_timer = 0;
+}
+
+/* set_layer needs layer-shell v2 (we bind at most v3, see the registry
+ * handler); on a v1-only compositor there is no escape from TOP. */
+static void
+fs_set_bar_layer(int overlay)
+{
+    if (!g_bar.layer_surface || !g_bar.surface)
+        return;
+    if (g_wl.layer_shell_version < 2)
+        return;
+    zwlr_layer_surface_v1_set_layer(g_bar.layer_surface,
+        overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
+                : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
+    /* Revealed over fullscreen the bar overlays the app (Windows does the
+     * same); back on TOP it reserves its strip again for normal windows. */
+    zwlr_layer_surface_v1_set_exclusive_zone(g_bar.layer_surface,
+        overlay ? 0 : BAR_HEIGHT);
+    wl_surface_commit(g_bar.surface);
+}
+
+static void
+fs_reveal_bar(void)
+{
+    fs_hide_cancel();
+    if (g_bar.fs_revealed || !g_bar.layer_surface)
+        return;
+    if (g_wl.layer_shell_version < 2)
+        return;
+    g_bar.fs_revealed = 1;
+    fs_set_bar_layer(1);
+}
+
+static void
+fs_demote_bar(void)
+{
+    fs_hide_cancel();
+    if (!g_bar.fs_revealed)
+        return;
+    g_bar.fs_revealed = 0;
+    fs_set_bar_layer(0);
+}
+
+static gboolean fs_hide_fire(gpointer data);
+
+static void
+fs_arm_hide_timer(void)
+{
+    if (g_bar.fs_hide_timer || !g_sni.glib_ctx)
+        return;
+    GSource *src = g_timeout_source_new(FS_HIDE_DELAY_MS);
+    g_source_set_callback(src, fs_hide_fire, NULL, NULL);
+    g_bar.fs_hide_timer = g_source_attach(src, g_sni.glib_ctx);
+    g_source_unref(src);
+}
+
+static gboolean
+fs_hide_fire(gpointer data)
+{
+    (void)data;
+    g_bar.fs_hide_timer = 0;
+    if (!g_bar.fs_revealed)
+        return G_SOURCE_REMOVE;
+    if (fs_must_stay_visible()) {
+        /* A popup above the bar (or a drag) is in use; poll again shortly.
+         * When it closes, the leave it generates re-arms the normal path. */
+        fs_arm_hide_timer();
+        return G_SOURCE_REMOVE;
+    }
+    if (fs_pointer_on_own_surfaces())
+        return G_SOURCE_REMOVE;    /* pointer leave re-arms on its way out */
+    fs_demote_bar();
+    return G_SOURCE_REMOVE;
+}
+
+static void
+fs_hide_schedule(void)
+{
+    if (g_bar.fs_revealed)
+        fs_arm_hide_timer();
+}
+
+static void
+fs_strip_destroy(void)
+{
+    if (g_bar.fs_strip_layer) {
+        zwlr_layer_surface_v1_destroy(g_bar.fs_strip_layer);
+        g_bar.fs_strip_layer = NULL;
+    }
+    if (g_bar.fs_strip_surface) {
+        wl_surface_destroy(g_bar.fs_strip_surface);
+        g_bar.fs_strip_surface = NULL;
+    }
+    shm_pool_cleanup(&g_bar.fs_strip_pool);
+    g_bar.fs_strip_configured = 0;
+    g_bar.fs_strip_width = g_bar.fs_strip_height = g_bar.fs_strip_scale = 0;
+}
+
+static void
+fs_strip_configure(void *data, struct zwlr_layer_surface_v1 *surface,
+                   uint32_t serial, uint32_t width, uint32_t height)
+{
+    (void)data;
+    zwlr_layer_surface_v1_ack_configure(surface, serial);
+    if (!g_bar.fs_strip_surface || width == 0 || height == 0)
+        return;
+
+    int scale = g_bar.scale ? g_bar.scale : 1;
+    if (g_bar.fs_strip_configured &&
+        (int)width == g_bar.fs_strip_width &&
+        (int)height == g_bar.fs_strip_height &&
+        scale == g_bar.fs_strip_scale)
+        return;
+
+    int phys_w = (int)width * scale;
+    int phys_h = (int)height * scale;
+    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_w);
+    if (shm_pool_init(&g_bar.fs_strip_pool,
+                      (size_t)stride * (size_t)phys_h) < 0)
+        return;
+    memset(g_bar.fs_strip_pool.data, 0, (size_t)stride * (size_t)phys_h);
+    struct wl_buffer *buffer = shm_pool_create_buffer(&g_bar.fs_strip_pool,
+        phys_w, phys_h, stride, WL_SHM_FORMAT_ARGB8888);
+    if (!buffer)
+        return;
+
+    g_bar.fs_strip_width = (int)width;
+    g_bar.fs_strip_height = (int)height;
+    g_bar.fs_strip_scale = scale;
+    g_bar.fs_strip_configured = 1;
+
+    wl_surface_set_buffer_scale(g_bar.fs_strip_surface, scale);
+    /* Fully transparent, but keep the whole strip hit-testable: the input
+     * region is what matters, not the pixels. */
+    struct wl_region *region = wl_compositor_create_region(g_wl.compositor);
+    if (region) {
+        wl_region_add(region, 0, 0, (int32_t)width, (int32_t)height);
+        wl_surface_set_input_region(g_bar.fs_strip_surface, region);
+        wl_region_destroy(region);
+    }
+    wl_surface_attach(g_bar.fs_strip_surface, buffer, 0, 0);
+    wl_surface_damage_buffer(g_bar.fs_strip_surface, 0, 0, phys_w, phys_h);
+    wl_surface_commit(g_bar.fs_strip_surface);
+}
+
+static void
+fs_strip_closed(void *data, struct zwlr_layer_surface_v1 *surface)
+{
+    (void)data;
+    (void)surface;
+    fs_strip_destroy();
+}
+
+static const struct zwlr_layer_surface_v1_listener fs_strip_listener = {
+    .configure = fs_strip_configure,
+    .closed = fs_strip_closed,
+};
+
+static void
+fs_strip_create(void)
+{
+    if (g_bar.fs_strip_surface || !g_wl.compositor || !g_wl.shm ||
+        !g_wl.layer_shell)
+        return;
+
+    struct wl_surface *surf = wl_compositor_create_surface(g_wl.compositor);
+    if (!surf)
+        return;
+    /* Same NULL output as the bar itself, so the strip tracks it. */
+    struct zwlr_layer_surface_v1 *ls =
+        zwlr_layer_shell_v1_get_layer_surface(g_wl.layer_shell, surf, NULL,
+            ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "jtlab-fs-strip");
+    if (!ls) {
+        wl_surface_destroy(surf);
+        return;
+    }
+
+    g_bar.fs_strip_surface = surf;
+    g_bar.fs_strip_layer = ls;
+    zwlr_layer_surface_v1_add_listener(ls, &fs_strip_listener, NULL);
+    zwlr_layer_surface_v1_set_anchor(ls,
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT |
+        ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM);
+    zwlr_layer_surface_v1_set_size(ls, 0, FS_STRIP_HEIGHT);
+    /* -1: sit on the very edge, ignoring exclusive zones (the hidden
+     * bar's included), without reserving any space itself. */
+    zwlr_layer_surface_v1_set_exclusive_zone(ls, -1);
+    zwlr_layer_surface_v1_set_keyboard_interactivity(ls,
+        ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    wl_surface_commit(surf);
+}
+
+/* Recompute whether any toplevel is fullscreen and map/unmap the strip
+ * to match. Called from the toplevel state/closed handlers. */
+static void
+fs_fullscreen_recompute(void)
+{
+    int any = 0;
+    for (int i = 0; i < g_n_toplevels; i++) {
+        if (g_toplevels[i].fullscreen) {
+            any = 1;
+            break;
+        }
+    }
+    if (any == g_bar.fs_any)
+        return;
+    g_bar.fs_any = any;
+    if (any) {
+        fs_strip_create();
+    } else {
+        fs_strip_destroy();
+        fs_demote_bar();
+    }
+}
+
+static void
+fs_teardown(void)
+{
+    fs_hide_cancel();
+    fs_strip_destroy();
+    g_bar.fs_any = 0;
+    g_bar.fs_revealed = 0;
+}
+
 struct bar_hover_ent {
     int *field;
     int def;
@@ -17410,6 +17718,12 @@ pointer_handle_enter(void *data, struct wl_pointer *pointer,
     g_pointer.x = wl_fixed_to_double(sx);
     g_pointer.y = wl_fixed_to_double(sy);
     g_pointer.enter_surface = surface;
+    /* Bottom-edge strip hovered over fullscreen: show the bar above it.
+     * Coming back onto the bar itself cancels a pending hide. */
+    if (g_bar.fs_strip_surface && surface == g_bar.fs_strip_surface)
+        fs_reveal_bar();
+    else if (surface == g_bar.surface)
+        fs_hide_cancel();
     pointer_refresh_hover();
 }
 
@@ -17441,6 +17755,10 @@ pointer_handle_leave(void *data, struct wl_pointer *pointer,
     bar_drag_reset();
     hover_clear_all();
     render_request();
+    /* Off the bar (or strip/flyout) over fullscreen: start the hide grace
+     * period. The timer rechecks popups/pointer at fire time, so entering
+     * a flyout on the way out only delays it. */
+    fs_hide_schedule();
 }
 
 static void
@@ -19096,14 +19414,16 @@ toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, str
     if (idx < 0) return;
     int was = g_toplevels[idx].activated;
     int now = 0;
+    int fs = 0;
     uint32_t *s;
     wl_array_for_each(s, state) {
-        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED) {
+        if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_ACTIVATED)
             now = 1;
-            break;
-        }
+        else if (*s == ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN)
+            fs = 1;
     }
     g_toplevels[idx].activated = now;
+    g_toplevels[idx].fullscreen = fs;
     if (now && !was) {
         g_toplevels[idx].focus_seq = ++g_toplevel_focus_seq;
         /* The compositor normally deactivates the old handle too, but keep our
@@ -19111,6 +19431,7 @@ toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, str
         for (int i = 0; i < g_n_toplevels; i++)
             if (i != idx) g_toplevels[i].activated = 0;
     }
+    fs_fullscreen_recompute();
 }
 
 static void
@@ -19251,6 +19572,7 @@ toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
     g_toplevels[idx] = g_toplevels[--g_n_toplevels];
     toplevel_remap_popups(idx, old_last);
     toplevel_recalc_layout();
+    fs_fullscreen_recompute();
     render_request();
 }
 
@@ -19310,6 +19632,7 @@ toplevel_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m
 static void
 cleanup(void)
 {
+    fs_teardown();
     shot_end();
     wlp_close();            /* join loader thread and release thumbnails */
     transition_cancel(&g_fly_trans);
@@ -19379,6 +19702,7 @@ toplevels_clear(void)
         free(g_toplevels[i].title);
     }
     g_n_toplevels = 0;
+    fs_fullscreen_recompute();
     gpopup_close();
     cpop_close();
     toplevel_recalc_layout();
@@ -19440,6 +19764,7 @@ registry_global(void *data, struct wl_registry *reg, uint32_t name,
     } else if (strcmp(interface, zwlr_layer_shell_v1_interface.name) == 0) {
         if (g_wl.layer_shell) return;
         uint32_t v = version < 3 ? version : 3;
+        g_wl.layer_shell_version = v;
         g_wl.layer_shell = wl_registry_bind(reg, name, &zwlr_layer_shell_v1_interface, v);
         g_wl.layer_shell_name = name;
     } else if (strcmp(interface, xdg_wm_base_interface.name) == 0) {
@@ -19635,6 +19960,7 @@ state_init(void)
     g_bar.fly_pool.fd = -1;
     g_bar.menu_pool.fd = -1;
     g_bar.osk_pool.fd = -1;
+    g_bar.fs_strip_pool.fd = -1;
     g_bar.scale = 1;
     g_pw.retry_delay_ms = 250;
     g_pointer.hover_menu_idx = -1;
