@@ -37,6 +37,7 @@
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
 #include <spa/param/props.h>
+#include <spa/param/route.h>
 #include <spa/pod/builder.h>
 #include <spa/pod/pod.h>
 
@@ -1150,8 +1151,36 @@ struct audio_dev {
     int muted;
     int channels;
     int is_sink;
+    uint32_t device_id;          /* PW global id of the parent Device, 0 if none */
+    int card_profile_device;     /* "card.profile.device": logical device index
+                                    matching Route.device, -1 when unknown */
     char name[128];
     char desc[160];
+};
+
+/* A PW Device (e.g. an ALSA card) and the routes currently active on it.
+ * WirePlumber persists a routed sink/source's volume/mute only when the
+ * change arrives as a Device Route param with save=true (its
+ * device/state-routes.lua hook -> ~/.local/state/wireplumber/default-routes);
+ * setting the node's own Props is lost on restart for such devices. */
+#define PW_MAX_HWDEVICES 32
+#define PW_MAX_ROUTES 16
+
+struct audio_route {
+    int index;                   /* SPA_PARAM_ROUTE_index */
+    int direction;               /* SPA_DIRECTION_INPUT/OUTPUT, -1 unknown */
+    int device;                  /* SPA_PARAM_ROUTE_device, -1 unknown */
+    int profile;                 /* SPA_PARAM_ROUTE_profile, -1 unknown */
+    int channels;                /* channel count in the route's props */
+};
+
+struct audio_hwdev {
+    uint32_t id;
+    struct pw_proxy *proxy;
+    struct spa_hook dev_listener;
+    struct spa_hook proxy_listener;
+    struct audio_route routes[PW_MAX_ROUTES];
+    int n_routes;
 };
 
 static struct {
@@ -1164,7 +1193,9 @@ static struct {
     uint32_t metadata_id;
     struct spa_hook metadata_listener;
     struct audio_dev devices[PW_MAX_DEVICES];
+    struct audio_hwdev hwdevices[PW_MAX_HWDEVICES];
     _Atomic int n_devices;
+    _Atomic int n_hwdevices;
     _Atomic int n_sinks, n_sources;
     int sink_idx;
     int source_idx;
@@ -1189,6 +1220,17 @@ static const struct pw_node_events node_events = {
 };
 
 static const struct pw_proxy_events node_proxy_events = {
+    .version = PW_VERSION_PROXY_EVENTS,
+};
+
+static void device_event_param(void *data, int seq, uint32_t id, uint32_t index,
+                               uint32_t next, const struct spa_pod *param);
+static const struct pw_device_events device_events = {
+    .version = PW_VERSION_DEVICE_EVENTS,
+    .param = device_event_param,
+};
+
+static const struct pw_proxy_events device_proxy_events = {
     .version = PW_VERSION_PROXY_EVENTS,
 };
 
@@ -1249,6 +1291,15 @@ registry_event_global(void *data, uint32_t id, uint32_t permissions,
         memset(d, 0, sizeof(*d));
         d->id = id;
         d->is_sink = is_sink;
+        d->card_profile_device = -1;
+        const char *dev_id = spa_dict_lookup(props, PW_KEY_DEVICE_ID);
+        if (dev_id)
+            d->device_id = (uint32_t)strtoul(dev_id, NULL, 10);
+        /* No PW_KEY_* constant for this one; it is the logical device index
+         * that SPA_PARAM_ROUTE_device on the parent Device refers to. */
+        const char *cpd = spa_dict_lookup(props, "card.profile.device");
+        if (cpd)
+            d->card_profile_device = (int)strtol(cpd, NULL, 10);
 
         const char *node_name = spa_dict_lookup(props, PW_KEY_NODE_NAME);
         const char *desc = spa_dict_lookup(props, PW_KEY_NODE_DESCRIPTION);
@@ -1285,6 +1336,35 @@ registry_event_global(void *data, uint32_t id, uint32_t permissions,
         return;
     }
 
+    if (strcmp(type, PW_TYPE_INTERFACE_Device) == 0) {
+        if (props) {
+            const char *mc = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
+            if (mc && strcmp(mc, "Audio/Device") != 0) return;
+        }
+        if (g_pw.n_hwdevices >= PW_MAX_HWDEVICES) return;
+        struct audio_hwdev *hw = &g_pw.hwdevices[g_pw.n_hwdevices];
+        memset(hw, 0, sizeof(*hw));
+        hw->id = id;
+        hw->proxy = pw_registry_bind(g_pw.registry, id, type,
+                                     version < PW_VERSION_DEVICE ? version : PW_VERSION_DEVICE, 0);
+        if (hw->proxy) {
+            spa_zero(hw->dev_listener);
+            spa_zero(hw->proxy_listener);
+            pw_device_add_listener((struct pw_device *)hw->proxy,
+                                   &hw->dev_listener, &device_events, hw);
+            pw_proxy_add_listener(hw->proxy, &hw->proxy_listener,
+                                  &device_proxy_events, hw);
+            uint32_t ids[] = { SPA_PARAM_Route };
+            pw_device_subscribe_params((struct pw_device *)hw->proxy, ids, 1);
+            /* Snapshot the active routes now; subscribe alone only reports
+             * later changes on some servers. */
+            pw_device_enum_params((struct pw_device *)hw->proxy, 0,
+                                  SPA_PARAM_Route, 0, PW_MAX_ROUTES, NULL);
+        }
+        g_pw.n_hwdevices++;
+        return;
+    }
+
     if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0) {
         if (!props) return;
         const char *mn = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
@@ -1318,6 +1398,44 @@ registry_event_global_remove(void *data, uint32_t id)
         g_pw.default_sink_valid = 0;
         g_pw.default_source_valid = 0;
         render_request();
+        return;
+    }
+    /* Same array-shift dance as the node removal below: the listeners'
+     * data pointers point into g_pw.hwdevices[], so every entry after the
+     * removed one must have its hooks dropped before the memmove and
+     * re-added against its new address. */
+    for (int i = 0; i < g_pw.n_hwdevices; i++) {
+        if (g_pw.hwdevices[i].id != id) continue;
+        struct audio_hwdev *hw = &g_pw.hwdevices[i];
+        int n_after = g_pw.n_hwdevices - i - 1;
+
+        if (hw->proxy) {
+            spa_hook_remove(&hw->dev_listener);
+            spa_hook_remove(&hw->proxy_listener);
+            pw_proxy_destroy(hw->proxy);
+            hw->proxy = NULL;
+        }
+        for (int k = i + 1; k < g_pw.n_hwdevices; k++) {
+            struct audio_hwdev *s = &g_pw.hwdevices[k];
+            if (s->proxy) {
+                spa_hook_remove(&s->dev_listener);
+                spa_hook_remove(&s->proxy_listener);
+            }
+        }
+        if (n_after > 0)
+            memmove(&g_pw.hwdevices[i], &g_pw.hwdevices[i + 1],
+                    (size_t)n_after * sizeof(struct audio_hwdev));
+        g_pw.n_hwdevices--;
+
+        for (int k = i; k < g_pw.n_hwdevices; k++) {
+            struct audio_hwdev *s = &g_pw.hwdevices[k];
+            if (s->proxy) {
+                pw_device_add_listener((struct pw_device *)s->proxy,
+                                       &s->dev_listener, &device_events, s);
+                pw_proxy_add_listener(s->proxy, &s->proxy_listener,
+                                      &device_proxy_events, s);
+            }
+        }
         return;
     }
     for (int i = 0; i < g_pw.n_devices; i++) {
@@ -1437,6 +1555,117 @@ node_event_param(void *data, int seq, uint32_t id, uint32_t index,
         d->channels = n_ch;
     }
     if (muted >= 0) d->muted = muted;
+    render_request();
+}
+
+/* Track the currently active routes on a Device from its SPA_PARAM_Route
+ * params. Only the fields the volume/mute setter needs are kept: which
+ * route it is (index/direction/device/profile) and its channel count. */
+static void
+device_event_param(void *data, int seq, uint32_t id, uint32_t index,
+                   uint32_t next, const struct spa_pod *param)
+{
+    (void)seq; (void)index; (void)next;
+
+    struct audio_hwdev *hw = data;
+    if (!hw || !param) return;
+    if (id != SPA_PARAM_Route) return;
+    if (param->type != SPA_TYPE_Object) return;
+
+    const struct spa_pod_object *obj = (const struct spa_pod_object *)param;
+    if (obj->body.type != SPA_TYPE_OBJECT_ParamRoute) return;
+    if (param->size <= sizeof(struct spa_pod_object_body)) return;
+
+    const uint8_t *body = (const uint8_t *)&obj->body + sizeof(struct spa_pod_object_body);
+    uint32_t body_size = (uint32_t)(param->size - sizeof(struct spa_pod_object_body));
+
+    int r_index = -1, r_direction = -1, r_device = -1, r_profile = -1, r_channels = 0;
+
+    uint32_t off = 0;
+    while (off + 8 <= body_size) {
+        const void *raw = body + off;
+        const struct spa_pod_prop *prop = raw;
+        uint32_t prop_size = SPA_POD_PROP_SIZE(prop);
+        if (prop_size == 0 || prop_size > body_size - off) break;
+        uint32_t padded = (uint32_t)SPA_ROUND_UP_N(prop_size, 8);
+        if (padded > body_size - off) break;
+        uint32_t value_size = SPA_POD_BODY_SIZE(&prop->value);
+        if (value_size > prop_size) { off += padded; continue; }
+
+        if ((prop->key == SPA_PARAM_ROUTE_index ||
+             prop->key == SPA_PARAM_ROUTE_direction ||
+             prop->key == SPA_PARAM_ROUTE_device ||
+             prop->key == SPA_PARAM_ROUTE_profile) &&
+            (prop->value.type == SPA_TYPE_Int || prop->value.type == SPA_TYPE_Id)) {
+            if (value_size >= sizeof(uint32_t)) {
+                int v = (int)*(const uint32_t *)SPA_POD_BODY(&prop->value);
+                if (prop->key == SPA_PARAM_ROUTE_index) r_index = v;
+                else if (prop->key == SPA_PARAM_ROUTE_direction) r_direction = v;
+                else if (prop->key == SPA_PARAM_ROUTE_device) r_device = v;
+                else r_profile = v;
+            }
+        } else if (prop->key == SPA_PARAM_ROUTE_props &&
+                   prop->value.type == SPA_TYPE_Object) {
+            /* Nested Props object: only the channel count is wanted. */
+            const void *vraw = &prop->value;
+            const struct spa_pod_object *pobj = vraw;
+            if (pobj->body.type == SPA_TYPE_OBJECT_Props &&
+                value_size > sizeof(struct spa_pod_object_body)) {
+                const uint8_t *pbody = (const uint8_t *)&pobj->body +
+                    sizeof(struct spa_pod_object_body);
+                uint32_t pbody_size =
+                    (uint32_t)(value_size - sizeof(struct spa_pod_object_body));
+                uint32_t poff = 0;
+                while (poff + 8 <= pbody_size) {
+                    const void *praw = pbody + poff;
+                    const struct spa_pod_prop *pprop = praw;
+                    uint32_t psize = SPA_POD_PROP_SIZE(pprop);
+                    if (psize == 0 || psize > pbody_size - poff) break;
+                    uint32_t ppadded = (uint32_t)SPA_ROUND_UP_N(psize, 8);
+                    if (ppadded > pbody_size - poff) break;
+                    uint32_t pvalue_size = SPA_POD_BODY_SIZE(&pprop->value);
+                    if (pvalue_size <= psize &&
+                        pprop->key == SPA_PROP_channelVolumes &&
+                        pprop->value.type == SPA_TYPE_Array &&
+                        pvalue_size >= sizeof(struct spa_pod_array_body)) {
+                        const struct spa_pod_array_body *arr =
+                            (const struct spa_pod_array_body *)SPA_POD_BODY(&pprop->value);
+                        if (arr->child.size == sizeof(float)) {
+                            uint32_t data_size =
+                                pvalue_size - (uint32_t)sizeof(*arr);
+                            int avail = (int)(data_size / sizeof(float));
+                            r_channels = avail > 64 ? 64 : avail;
+                        }
+                    }
+                    poff += ppadded;
+                }
+            }
+        }
+        off += padded;
+    }
+
+    if (r_index < 0) return;
+
+    struct audio_route *r = NULL;
+    for (int i = 0; i < hw->n_routes; i++) {
+        if (hw->routes[i].index == r_index) {
+            r = &hw->routes[i];
+            break;
+        }
+    }
+    if (!r) {
+        if (hw->n_routes >= PW_MAX_ROUTES) return;
+        r = &hw->routes[hw->n_routes++];
+        r->index = r_index;
+        r->direction = -1;
+        r->device = -1;
+        r->profile = -1;
+        r->channels = 0;
+    }
+    if (r_direction >= 0) r->direction = r_direction;
+    if (r_device >= 0) r->device = r_device;
+    if (r_profile >= 0) r->profile = r_profile;
+    if (r_channels > 0) r->channels = r_channels;
     render_request();
 }
 
@@ -1610,6 +1839,17 @@ pw_disconnect(void)
     g_pw.n_sources = 0;
     g_pw.sink_idx = -1;
     g_pw.source_idx = -1;
+
+    for (int i = 0; i < g_pw.n_hwdevices; i++) {
+        struct audio_hwdev *hw = &g_pw.hwdevices[i];
+        if (hw->proxy) {
+            spa_hook_remove(&hw->dev_listener);
+            spa_hook_remove(&hw->proxy_listener);
+            pw_proxy_destroy(hw->proxy);
+            hw->proxy = NULL;
+        }
+    }
+    g_pw.n_hwdevices = 0;
 
     if (g_pw.metadata) {
         spa_hook_remove(&g_pw.metadata_listener);
@@ -6331,6 +6571,87 @@ volpop_scroll(double delta)
     render_request();
 }
 
+/* Try to set volume/mute via the parent Device's active Route with
+ * save=true, which is the form WirePlumber records in its default-routes
+ * state and reapplies at boot. The Props sub-object carries only the field
+ * being changed; the device keeps the route's other props. Returns 1 when
+ * the Route param was sent, 0 when no route matches this node (routeless
+ * nodes, or a device whose route has not been reported) and the caller
+ * should fall back to the node's own Props. Caller holds the PW lock. */
+static int
+pw_set_route_props(struct audio_dev *d, int have_linear, float linear, int muted)
+{
+    if (!d || !d->device_id) return 0;
+    if (!have_linear && muted < 0) return 0;
+    if (have_linear && d->channels <= 0) return 0;
+
+    struct audio_hwdev *hw = NULL;
+    for (int i = 0; i < g_pw.n_hwdevices; i++) {
+        if (g_pw.hwdevices[i].id == d->device_id && g_pw.hwdevices[i].proxy) {
+            hw = &g_pw.hwdevices[i];
+            break;
+        }
+    }
+    if (!hw) return 0;
+
+    int want_direction = d->is_sink ? SPA_DIRECTION_OUTPUT : SPA_DIRECTION_INPUT;
+    const struct audio_route *route = NULL;
+    int candidates = 0;
+    for (int i = 0; i < hw->n_routes; i++) {
+        const struct audio_route *r = &hw->routes[i];
+        if (r->direction != want_direction || r->device < 0) continue;
+        if (d->card_profile_device >= 0 &&
+            r->device != d->card_profile_device)
+            continue;
+        route = r;
+        candidates++;
+    }
+    if (!route || candidates != 1) return 0;
+
+    uint8_t buffer[1024];
+    struct spa_pod_builder builder;
+    spa_pod_builder_init(&builder, buffer, sizeof(buffer));
+    struct spa_pod_frame frame;
+
+    spa_pod_builder_push_object(&builder, &frame,
+                                SPA_TYPE_OBJECT_ParamRoute, SPA_PARAM_Route);
+    spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_index, 0);
+    spa_pod_builder_int(&builder, route->index);
+    spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_direction, 0);
+    spa_pod_builder_id(&builder, (uint32_t)route->direction);
+    spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_device, 0);
+    spa_pod_builder_int(&builder, route->device);
+    if (route->profile >= 0) {
+        spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_profile, 0);
+        spa_pod_builder_int(&builder, route->profile);
+    }
+    spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_save, 0);
+    spa_pod_builder_bool(&builder, 1);
+    spa_pod_builder_prop(&builder, SPA_PARAM_ROUTE_props, 0);
+    struct spa_pod_frame props_frame;
+    spa_pod_builder_push_object(&builder, &props_frame,
+                                SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+    if (have_linear) {
+        spa_pod_builder_prop(&builder, SPA_PROP_channelVolumes, 0);
+        struct spa_pod_frame arr_frame;
+        spa_pod_builder_push_array(&builder, &arr_frame);
+        for (int i = 0; i < d->channels; i++)
+            spa_pod_builder_float(&builder, linear);
+        spa_pod_builder_pop(&builder, &arr_frame);
+    }
+    if (muted >= 0) {
+        spa_pod_builder_prop(&builder, SPA_PROP_mute, 0);
+        spa_pod_builder_bool(&builder, muted);
+    }
+    spa_pod_builder_pop(&builder, &props_frame);
+    spa_pod_builder_pop(&builder, &frame);
+
+    const struct spa_pod *pod = spa_pod_builder_deref(&builder, 0);
+    if (!pod) return 0;
+    pw_device_set_param((struct pw_device *)hw->proxy, SPA_PARAM_Route, 0, pod);
+    return 1;
+}
+
 static void
 pw_set_volume(float vol_pct)
 {
@@ -6343,6 +6664,11 @@ pw_set_volume(float vol_pct)
     pw_thread_loop_lock(g_pw.thread_loop);
     d = volpop_active_dev();
     if (!d || !d->proxy || d->channels == 0) {
+        pw_thread_loop_unlock(g_pw.thread_loop);
+        return;
+    }
+
+    if (pw_set_route_props(d, 1, linear, -1)) {
         pw_thread_loop_unlock(g_pw.thread_loop);
         return;
     }
@@ -6382,6 +6708,11 @@ pw_set_mute(int muted)
         return;
     }
 
+    if (pw_set_route_props(d, 0, 0.0f, muted)) {
+        pw_thread_loop_unlock(g_pw.thread_loop);
+        return;
+    }
+
     uint8_t buffer[256];
     struct spa_pod_builder builder;
     spa_pod_builder_init(&builder, buffer, sizeof(buffer));
@@ -6415,10 +6746,22 @@ pw_set_default(int idx)
     char json[640];
     snprintf(json, sizeof(json), "{\"name\":\"%s\"}", d->name);
 
-    if (g_pw.metadata)
+    if (g_pw.metadata) {
+        /* "default.configured.*" is the user preference: WirePlumber saves
+         * it to its default-nodes state file and restores it at boot, then
+         * derives the effective "default.*" from it. Setting only
+         * "default.*" (as before) changed this session but was never
+         * recorded anywhere. Set the configured key for persistence, then
+         * the effective key so the switch applies immediately (and still
+         * works under a non-WirePlumber session manager). */
+        pw_metadata_set_property(g_pw.metadata, 0,
+                                 d->is_sink ? "default.configured.audio.sink"
+                                            : "default.configured.audio.source",
+                                 "Spa:String:JSON", json);
         pw_metadata_set_property(g_pw.metadata, 0,
                                  d->is_sink ? "default.audio.sink" : "default.audio.source",
                                  "Spa:String:JSON", json);
+    }
     pw_thread_loop_unlock(g_pw.thread_loop);
 }
 
