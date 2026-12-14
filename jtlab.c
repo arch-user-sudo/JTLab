@@ -17154,10 +17154,13 @@ fs_set_bar_layer(int overlay)
     zwlr_layer_surface_v1_set_layer(g_bar.layer_surface,
         overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
                 : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
-    /* Revealed over fullscreen the bar overlays the app (Windows does the
-     * same); back on TOP it reserves its strip again for normal windows. */
-    zwlr_layer_surface_v1_set_exclusive_zone(g_bar.layer_surface,
-        overlay ? 0 : BAR_HEIGHT);
+    /* Deliberately do not touch the exclusive zone (BAR_HEIGHT, set once
+     * in bar_init): the compositor reserves it on every layer, so the
+     * usable area -- and with it maximized windows -- stays put across the
+     * promotion. Zeroing it here made maximized windows grow to the bottom
+     * edge while revealed, then shrink again on demote. Fullscreen windows
+     * ignore the usable area anyway, so the revealed bar simply overlays
+     * their bottom strip. */
     wl_surface_commit(g_bar.surface);
 }
 
