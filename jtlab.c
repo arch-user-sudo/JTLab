@@ -2966,6 +2966,11 @@ static struct transition g_osk_trans;
  * commit must damage the whole surface instead of an animated sub-region. */
 static int g_fly_full_damage = 1;
 
+/* Same idea for the menu surface: after (re)allocation the next commit must
+ * be a full damage; after that, commits only damage the panel's x-range
+ * (the surface is full output width, the panel is not). */
+static int g_menu_full_damage = 1;
+
 /* Exponential approach. 18/s is the continuous-time equivalent of the old
  * 25% per 16ms step: exp(-18 * 0.016) ~= 0.75. */
 #define TRANS_RATE 18.0
@@ -3130,16 +3135,20 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     return 1;
 }
 
-/* Wrap drawing of live content: pushes a group and translates it. Returns a
+/* Wrap drawing of live content: translates it under a save. Returns a
  * token for transition_end_frame, or 0 when the surface is at rest and the
- * caller can draw straight into the buffer. */
+ * caller can draw straight into the buffer. Drawing translated directly
+ * (instead of into a cairo group) avoids allocating and compositing a
+ * second full-surface buffer on every animated frame; the surface was
+ * already cleared, so the result is pixel-identical (the same trick the
+ * notification sheet's own slide uses). */
 static int
 transition_begin_frame(cairo_t *cr, struct transition *t)
 {
     transition_advance(t);
     if (!t->active && fabs(t->y) < 1e-9)
         return 0;
-    cairo_push_group(cr);
+    cairo_save(cr);
     if (t->horizontal)
         cairo_translate(cr, t->y, 0);
     else
@@ -3148,11 +3157,10 @@ transition_begin_frame(cairo_t *cr, struct transition *t)
 }
 
 static void
-transition_end_frame(cairo_t *cr, struct transition *t, int grouped)
+transition_end_frame(cairo_t *cr, struct transition *t, int translated)
 {
-    if (!grouped) return;
-    cairo_pop_group_to_source(cr);
-    cairo_paint(cr);
+    if (!translated) return;
+    cairo_restore(cr);
 }
 
 /* Draw the captured frame for a closing transition (in device pixels). */
@@ -4674,6 +4682,7 @@ theme_send_wallpaper_accent(int include_settings)
 /*    if (include_settings)*/
         theme_send_accent("jtsettings");
     theme_send_accent("jtfiles");
+    theme_send_accent("jterm");
     /* The compositor uses the same line protocol for the SSD close button and
      * the snap overlay, so a missing socket just means jtlabwc is not up yet. */
     theme_send_accent("jtlabwc");
@@ -4705,6 +4714,7 @@ theme_broadcast_rainbow(int on)
     theme_send_line("jtwpi", msg);
     theme_send_line("jtimv", msg);
     theme_send_line("jtfiles", msg);
+    theme_send_line("jterm", msg);
     theme_send_line("jtsettings", msg);
     theme_send_line("jtlabwc", msg);
     /* jtgreeter reads /etc/jt/rainbow.conf, which jtsettings owns. */
@@ -7430,6 +7440,17 @@ struct notif_entry {
     char summary[256];
     char body[512];
     int unread;
+    /* Shaped row text, built lazily on first draw and reused every frame
+     * (scrolling repaints at show rate; re-shaping markup per row per frame
+     * was a large slice of that cost). Rebuilt when the font generation or
+     * the available text width changes; dropped on remove/replace/clear. */
+    PangoLayout *title_layout;
+    PangoLayout *body_layout;
+    PangoLayout *time_layout;
+    int title_h;
+    int time_w, time_h;
+    unsigned layout_gen;
+    int layout_text_w;
 };
 
 static struct notif_entry g_notifs[NOTIF_MAX];
@@ -7524,6 +7545,8 @@ static void draw_slider(cairo_t *cr, double x, double y, double w, double h,
 static void draw_hover_circle(cairo_t *cr, double cx, double cy,
                               double icon_sz, double pad);
 static PangoFontDescription *notif_font(void);
+static void notif_entry_layouts_drop(struct notif_entry *e);
+static void notif_layouts_drop_all(void);
 
 static int
 notif_height(void)
@@ -8128,7 +8151,9 @@ notifpop_scroll(double delta)
     if (!smooth_scroll_by(&notif_anim, &g_npop.target_scroll, delta,
                           g_npop.max_scroll))
         return;
-    render_request();
+    /* Only the flyout surface moves; don't dirty the bar on every wheel
+     * event. The scroll tick repaints each frame from here on. */
+    g_bar.fly_needs_render = 1;
 }
 
 static void
@@ -8136,9 +8161,13 @@ notif_remove_idx(int idx, uint32_t reason)
 {
     if (idx < 0 || idx >= g_n_notifs) return;
     uint32_t id = g_notifs[idx].id;
+    /* Entries shift by value below, so the removed entry's cached layouts
+     * must be released first and the duplicated tail slot cleared after. */
+    notif_entry_layouts_drop(&g_notifs[idx]);
     memmove(&g_notifs[idx], &g_notifs[idx + 1],
             (size_t)(g_n_notifs - idx - 1) * sizeof(struct notif_entry));
     g_n_notifs--;
+    memset(&g_notifs[g_n_notifs], 0, sizeof(struct notif_entry));
     if (g_sni.dbus_conn) {
         g_dbus_connection_emit_signal(g_sni.dbus_conn, NULL,
             "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
@@ -8174,7 +8203,9 @@ notif_clear_all(void)
         }
         g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
     }
+    notif_layouts_drop_all();
     g_n_notifs = 0;
+    memset(g_notifs, 0, sizeof(g_notifs));
     notif_store_save();
     if (g_npop.open) {
         g_npop.scroll = 0;
@@ -8196,11 +8227,14 @@ notif_add(const char *app_name, const char *app_id, const char *summary,
     struct notif_entry *e;
     if (idx >= 0) {
         e = &g_notifs[idx];
+        /* Replaced in place: cached text belongs to the old contents. */
+        notif_entry_layouts_drop(e);
     } else {
         if (g_n_notifs >= NOTIF_MAX)
             notif_remove_idx(0, 3);
         idx = g_n_notifs++;
         e = &g_notifs[idx];
+        notif_entry_layouts_drop(e);
         do {
             g_next_notif_id = (g_next_notif_id % 0xFFFFFFFE) + 1;
         } while (g_next_notif_id == 0);
@@ -10102,7 +10136,11 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
             need_render = 1;
         }
     }
-    if (need_render || loaded < g_wlp.n_entries) render_request();
+    /* More thumbnails may still be arriving; ask for another flyout frame
+     * (paced by fly_frame_pending in main_loop) instead of dirtying the
+     * bar surface too -- the bar does not change while thumbnails load. */
+    if (need_render || loaded < g_wlp.n_entries)
+        g_bar.fly_needs_render = 1;
 
     double px = g_wlp.x;
     double py = g_wlp.y;
@@ -10225,7 +10263,96 @@ xml_escape_append(GString *s, const char *in)
 }
 
 static void
-notif_draw_row(cairo_t *cr, PangoLayout *pl, int row)
+notif_entry_layouts_drop(struct notif_entry *e)
+{
+    g_clear_object(&e->title_layout);
+    g_clear_object(&e->body_layout);
+    g_clear_object(&e->time_layout);
+    e->title_h = 0;
+    e->time_w = e->time_h = 0;
+    e->layout_gen = 0;
+    e->layout_text_w = 0;
+}
+
+static void
+notif_layouts_drop_all(void)
+{
+    for (int i = 0; i < g_n_notifs; i++)
+        notif_entry_layouts_drop(&g_notifs[i]);
+}
+
+/* Build (or reuse) this entry's shaped row text. The layouts live in the
+ * shared Pango context; update_layout rebinds them to the current cairo
+ * context each draw (cheap -- no re-shaping). Fonts/widths match exactly
+ * what the old per-frame scratch-layout code produced: title and body at
+ * clock_font() size with ellipsized width, time at clock_font(). */
+static void
+notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
+{
+    int text_w = (int)g_npop.text_w;
+    if (e->title_layout && e->layout_gen == g_font_gen &&
+        e->layout_text_w == text_w) {
+        pango_cairo_update_layout(cr, e->title_layout);
+        if (e->body_layout)
+            pango_cairo_update_layout(cr, e->body_layout);
+        if (e->time_layout)
+            pango_cairo_update_layout(cr, e->time_layout);
+        return;
+    }
+
+    if (!g_pango_ctx) {
+        g_pango_ctx = pango_cairo_create_context(cr);
+        if (g_pango_ctx)
+            pango_context_no_antialias(g_pango_ctx);
+    }
+    if (!g_pango_ctx) return;
+
+    notif_entry_layouts_drop(e);
+    e->title_layout = pango_layout_new(g_pango_ctx);
+    e->body_layout = pango_layout_new(g_pango_ctx);
+    e->time_layout = pango_layout_new(g_pango_ctx);
+    if (!e->title_layout || !e->body_layout || !e->time_layout) {
+        notif_entry_layouts_drop(e);
+        return;
+    }
+    pango_cairo_update_layout(cr, e->title_layout);
+    pango_cairo_update_layout(cr, e->body_layout);
+    pango_cairo_update_layout(cr, e->time_layout);
+
+    pango_layout_set_font_description(e->title_layout, clock_font());
+    GString *t = g_string_new("<b>");
+    xml_escape_append(t, e->summary[0] ? e->summary : e->app_name);
+    g_string_append(t, "</b>");
+    pango_layout_set_markup(e->title_layout, t->str, -1);
+    g_string_free(t, TRUE);
+    pango_layout_set_width(e->title_layout, text_w * PANGO_SCALE);
+    pango_layout_set_ellipsize(e->title_layout, PANGO_ELLIPSIZE_END);
+    pango_layout_get_pixel_size(e->title_layout, NULL, &e->title_h);
+
+    if (e->body[0]) {
+        pango_layout_set_font_description(e->body_layout, clock_font());
+        pango_layout_set_text(e->body_layout, e->body, -1);
+        pango_layout_set_width(e->body_layout, text_w * PANGO_SCALE);
+        pango_layout_set_ellipsize(e->body_layout, PANGO_ELLIPSIZE_END);
+    } else {
+        g_clear_object(&e->body_layout);
+    }
+
+    char ts[16];
+    struct tm tmv;
+    time_t tt = (time_t)(e->ts_ms / 1000);
+    localtime_r(&tt, &tmv);
+    strftime(ts, sizeof(ts), "%I:%M %p", &tmv);
+    pango_layout_set_font_description(e->time_layout, clock_font());
+    pango_layout_set_text(e->time_layout, ts, -1);
+    pango_layout_get_pixel_size(e->time_layout, &e->time_w, &e->time_h);
+
+    e->layout_gen = g_font_gen;
+    e->layout_text_w = text_w;
+}
+
+static void
+notif_draw_row(cairo_t *cr, int row)
 {
     struct notif_entry *e = &g_notifs[g_n_notifs - 1 - row];
     double ry = g_npop.list_y + row * NOTIF_ROW_H - round(g_npop.scroll);
@@ -10242,46 +10369,26 @@ notif_draw_row(cairo_t *cr, PangoLayout *pl, int row)
                        6, MENU_HOVER_A * 0.5);
     }
 
-    GString *t = g_string_new("<b>");
-    xml_escape_append(t, e->summary[0] ? e->summary : e->app_name);
-    g_string_append(t, "</b>");
-    pango_layout_set_markup(pl, t->str, -1);
-    g_string_free(t, TRUE);
-    pango_layout_set_width(pl, (int)(g_npop.text_w * PANGO_SCALE));
-    pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
-    int tht, thh;
-    pango_layout_get_pixel_size(pl, &tht, &thh);
-    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.95);
-    cairo_move_to(cr, g_npop.text_x, box_y + NOTIF_TEXT_PAD_Y);
-    pango_cairo_show_layout(cr, pl);
-
-    if (e->body[0]) {
-        pango_layout_set_attributes(pl, NULL);
-        pango_layout_set_text(pl, e->body, -1);
-        pango_layout_set_width(pl, (int)(g_npop.text_w * PANGO_SCALE));
-        pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
-        cairo_move_to(cr, g_npop.text_x,
-                      box_y + NOTIF_TEXT_PAD_Y + thh + NOTIF_LINE_SPACING);
-        pango_cairo_show_layout(cr, pl);
+    /* Title/body/time come from the entry's cached layouts -- shaped once,
+     * then blitted (text-show only) on every following frame. */
+    notif_entry_layouts_ensure(e, cr);
+    if (e->title_layout) {
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.95);
+        cairo_move_to(cr, g_npop.text_x, box_y + NOTIF_TEXT_PAD_Y);
+        pango_cairo_show_layout(cr, e->title_layout);
     }
-    pango_layout_set_width(pl, -1);
-    pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_NONE);
-
-    char ts[16];
-    struct tm tmv;
-    time_t tt = (time_t)(e->ts_ms / 1000);
-    localtime_r(&tt, &tmv);
-    strftime(ts, sizeof(ts), "%I:%M %p", &tmv);
-    pango_layout_set_font_description(pl, clock_font());
-    pango_layout_set_attributes(pl, NULL);
-    pango_layout_set_text(pl, ts, -1);
-    int tw, th;
-    pango_layout_get_pixel_size(pl, &tw, &th);
-    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.85);
-    cairo_move_to(cr, g_npop.time_right - tw,
-                  ry + NOTIF_ROW_H / 2.0 - th / 2.0);
-    pango_cairo_show_layout(cr, pl);
-    pango_layout_set_font_description(pl, clock_font());
+    if (e->body_layout) {
+        cairo_move_to(cr, g_npop.text_x,
+                      box_y + NOTIF_TEXT_PAD_Y + e->title_h +
+                      NOTIF_LINE_SPACING);
+        pango_cairo_show_layout(cr, e->body_layout);
+    }
+    if (e->time_layout) {
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.85);
+        cairo_move_to(cr, g_npop.time_right - e->time_w,
+                      ry + NOTIF_ROW_H / 2.0 - e->time_h / 2.0);
+        pango_cairo_show_layout(cr, e->time_layout);
+    }
 
     double tcx = g_npop.trash_cx;
     double tcy = ry + NOTIF_ROW_H / 2.0;
@@ -14470,7 +14577,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             double ry = g_npop.list_y + i * NOTIF_ROW_H - round(g_npop.scroll);
             if (ry >= g_npop.list_y + g_npop.list_h) break;
             if (ry + NOTIF_ROW_H <= g_npop.list_y) continue;
-            notif_draw_row(cr, pl, i);
+            notif_draw_row(cr, i);
         }
         cairo_restore(cr);
 
@@ -15026,6 +15133,10 @@ menu_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->menu_frame_cb = NULL;
     wl_callback_destroy(cb);
     b->menu_frame_pending = 0;
+    /* Same as fly_frame_done: let this surface's own clock tick the menu
+     * scroll animations instead of depending on the bar's 1px-damage
+     * fallback commits. */
+    anim_tick_all();
 }
 
 static const struct wl_callback_listener menu_frame_listener = {
@@ -15048,6 +15159,32 @@ menu_commit(struct bar *b)
         .listener = &menu_frame_listener,
         .listener_data = b,
     };
+
+    /* Everything the menu draws -- panel, context popup, power tooltip --
+     * lives within the panel's x-range (MENU_MARGIN_L .. +mw); the rest of
+     * the full-width surface is transparent and redrawn identically.
+     * Limiting damage to that range keeps the compositor from re-uploading
+     * the whole output-width buffer every frame (e.g. throughout the
+     * ease-in). Vertical travel during the transition spans the full
+     * height, so y stays fully damaged. */
+    if (!g_menu_full_damage && b->menu_surf_width > 0 &&
+        b->menu_surf_height > 0) {
+        int mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
+        int x0 = MENU_MARGIN_L - MENU_SHADOW_W - 2;
+        int x1 = MENU_MARGIN_L + mw + MENU_SHADOW_W + 2;
+        if (x0 < 0) x0 = 0;
+        if (x1 > b->menu_surf_width) x1 = b->menu_surf_width;
+        if (x1 > x0) {
+            c.damage_valid = 1;
+            c.damage_x = x0;
+            c.damage_y = 0;
+            c.damage_w = x1 - x0;
+            c.damage_h = b->menu_surf_height;
+        }
+    }
+    if (!c.damage_valid)
+        g_menu_full_damage = 0;
+
     surf_commit(&c);
 }
 
@@ -15064,6 +15201,7 @@ menu_surface_size_alloc(struct bar *b, int width, int height)
         return;
     b->menu_surf_width = width;
     b->menu_surf_height = height;
+    g_menu_full_damage = 1;
     if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
     SURFACE_CLEAR(b->menu_cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
@@ -15211,9 +15349,9 @@ menu_surface_render(struct bar *b)
     }
     layout_set_font_size(pl, FONT_SIZE);
 
-    int grouped = transition_begin_frame(cr, &g_menu_trans);
+    int translated = transition_begin_frame(cr, &g_menu_trans);
     menu_draw(cr, pl, g_bar.menu_height);
-    transition_end_frame(cr, &g_menu_trans, grouped);
+    transition_end_frame(cr, &g_menu_trans, translated);
 
     g_object_unref(pl);
 
@@ -15342,6 +15480,13 @@ fly_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->fly_frame_cb = NULL;
     wl_callback_destroy(cb);
     b->fly_frame_pending = 0;
+    /* Tick animations from this surface's own presentation clock. The
+     * flyout scrolls/transitions live here, so they must not wait on the
+     * bar's frame callback (kept alive only by bar_anim_frame's 1px-damage
+     * commits): alternating between the two surfaces' callbacks made the
+     * scroll steps land irregularly. All anim ticks are time-based, so a
+     * second tick from the bar callback in the same vsync advances by ~0. */
+    anim_tick_all();
 }
 
 static const struct wl_callback_listener fly_frame_listener = {
@@ -15385,6 +15530,30 @@ fly_commit(struct bar *b)
         x1 = fmax(x1, g_wlp.x + g_wlp.w);
         y1 = fmax(y1, b->fly_surf_height);
         partial = 1;
+    }
+    /* Pure scrolling (no slide transition running) only moves pixels inside
+     * the scrolling panel: the rest of the strip is redrawn identically
+     * every frame, so limit the damage to the panel rect(s) instead of
+     * making the compositor re-upload the whole full-width (and, with the
+     * notification sheet open, full-height) buffer on every scroll frame.
+     * The bar-app tooltip is drawn outside the panels, and the gpopup
+     * preview animates its own geometry, so either one forces full damage. */
+    if (!partial && !g_gpopup.animating && !g_bar_app_tip.shown) {
+        if (g_npop.open && g_npop.anim_src) {
+            x0 = fmin(x0, g_npop.x);
+            y0 = fmin(y0, g_npop.y);
+            x1 = fmax(x1, g_npop.x + g_npop.w);
+            y1 = fmax(y1, g_npop.y + g_npop.h);
+            partial = 1;
+        }
+        if (g_wlp.open && g_wlp.anim_src) {
+            double body_h = g_wlp.h - PPADDING;
+            x0 = fmin(x0, g_wlp.x);
+            y0 = fmin(y0, g_wlp.y);
+            x1 = fmax(x1, g_wlp.x + g_wlp.w);
+            y1 = fmax(y1, g_wlp.y + body_h);
+            partial = 1;
+        }
     }
     if (partial) {
         x0 = fmax(0.0, floor(x0) - 2.0);
@@ -15564,9 +15733,9 @@ flyout_surface_render(struct bar *b)
     }
     layout_set_font_size(pl, FONT_SIZE);
 
-    int grouped = transition_begin_frame(cr, &g_fly_trans);
+    int translated = transition_begin_frame(cr, &g_fly_trans);
     flyout_draw(cr, pl);
-    transition_end_frame(cr, &g_fly_trans, grouped);
+    transition_end_frame(cr, &g_fly_trans, translated);
 
     g_object_unref(pl);
 
@@ -15690,6 +15859,7 @@ osk_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->osk_frame_cb = NULL;
     wl_callback_destroy(cb);
     b->osk_frame_pending = 0;
+    anim_tick_all();
 }
 
 static const struct wl_callback_listener osk_frame_listener = {
@@ -15843,9 +16013,9 @@ osk_surface_render(struct bar *b)
     }
     layout_set_font_size(pl, FONT_SIZE);
 
-    int grouped = transition_begin_frame(cr, &g_osk_trans);
+    int translated = transition_begin_frame(cr, &g_osk_trans);
     osk_draw(cr, pl);
-    transition_end_frame(cr, &g_osk_trans, grouped);
+    transition_end_frame(cr, &g_osk_trans, translated);
 
     g_object_unref(pl);
 
@@ -19647,8 +19817,11 @@ main_loop(void)
         }
         if (g_bar.fly_needs_render && g_bar.fly_surf_configured &&
             !g_bar.fly_frame_pending) {
-            flyout_surface_render(&g_bar);
+            /* Clear before rendering so a repaint requested *during* the
+             * draw (e.g. wallpaper thumbnails still streaming in) survives
+             * into the next iteration instead of being wiped here. */
             g_bar.fly_needs_render = 0;
+            flyout_surface_render(&g_bar);
         }
         if (g_bar.menu_needs_render && g_bar.menu_surf_configured &&
             !g_bar.menu_frame_pending) {
@@ -19725,6 +19898,7 @@ teardown(void)
         cairo_surface_destroy(g_icon_fallback);
         g_icon_fallback = NULL;
     }
+    notif_layouts_drop_all();
     pango_cache_shutdown();
     g_clear_object(&g_sni.art_session);
     g_clear_object(&g_wx.session);
@@ -19816,6 +19990,10 @@ fonts_reload(void)
         return;
 
     g_font_gen++;
+    /* Cached row layouts belong to the context being dropped; the bumped
+     * generation would rebuild them lazily anyway, but free them now so
+     * nothing outlives the context. */
+    notif_layouts_drop_all();
     pango_cache_shutdown();
     render_request();
 }
