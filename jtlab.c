@@ -103,7 +103,7 @@ struct app_entry {
 };
 
 static struct {
-    int running;
+    volatile sig_atomic_t running;  /* written from the signal handler */
     char search[64];
     int *menu_idx;
     int menu_idx_cap;
@@ -119,6 +119,8 @@ static struct {
     int n_mid_pinned;
     int mid_pinned_cap;
     int apps_fd;
+    int apps_wd[8];                /* inotify watch descriptors, -1 = none */
+    int apps_ndirs;
     char art_url[512];
 } g_app = { .running = 1 };
 
@@ -242,7 +244,15 @@ shm_pool_init(struct shm_pool *p, size_t size)
     if (p->fd < 0) return -1;
 
     p->data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, p->fd, 0);
-    if (p->data == MAP_FAILED) { close(p->fd); p->fd = -1; return -1; }
+    if (p->data == MAP_FAILED) {
+        /* Leave data NULL, not the MAP_FAILED sentinel: callers that only
+         * check "non-NULL" (e.g. the preview frame-ready path) would
+         * otherwise wrap an invalid pointer after a failed init. */
+        p->data = NULL;
+        close(p->fd);
+        p->fd = -1;
+        return -1;
+    }
     p->wl_pool = wl_shm_create_pool(g_wl.shm, p->fd, (int32_t)size);
     if (!p->wl_pool) { shm_pool_cleanup(p); return -1; }
     return 0;
@@ -391,12 +401,14 @@ theme_set_accent(unsigned rgb)
 static void
 render_request(void)
 {
+    /* No conditional reads of menu_open/osk_popup: this runs on the PW
+     * thread too, where those plain fields would race the main thread.
+     * Setting the atomic dirty flags unconditionally is harmless -- the
+     * render loop only draws a surface when it is actually open. */
     g_bar.needs_render = 1;
     g_bar.fly_needs_render = 1;
-    if (g_bar.menu_open)
-        g_bar.menu_needs_render = 1;
-    if (g_bar.osk_popup)
-        g_bar.osk_needs_render = 1;
+    g_bar.menu_needs_render = 1;
+    g_bar.osk_needs_render = 1;
 }
 
 struct hover_delay {
@@ -441,6 +453,8 @@ struct sys_stats {
     guint props_sig;
     guint owner_sig;
     uint32_t mpris_gen;           /* bumped on player change; stale replies ignored */
+    int mpris_fetch_pending;      /* a GetAll call is in flight */
+    int mpris_discover_pending;   /* a ListNames call is in flight */
     int64_t last_refresh_ms;
     int ctrl_hover;
 };
@@ -467,9 +481,11 @@ struct audio_snap_item {
     int is_sink;
     int is_default;
     int dev_idx;
+    uint32_t id;                 /* PW node id: stable across array shifts */
 };
 
 struct audio_snapshot {
+    int n_items;                 /* entries actually filled in items[] */
     int n_sinks, n_sources;
     float sink_volume, source_volume;
     int sink_muted, source_muted;
@@ -499,6 +515,8 @@ struct gpopup_preview {
     struct shm_pool pool;
     uint32_t width, height;
     uint32_t shm_format;
+    uint32_t buf_width, buf_height, buf_format;  /* dims the pool buffer
+                                                    was actually created with */
     cairo_surface_t *surface;
     int pending;
     int failed;
@@ -1122,26 +1140,6 @@ audio_icon_x(void)
     return net_icon_x() - TRAY_GAP - NOTIF_ICON_SIZE;
 }
 
-static void
-audio_update(void)
-{
-    int present = 0;
-    int fd = open("/proc/asound/cards", O_RDONLY);
-    if (fd >= 0) {
-        char buf[512];
-        ssize_t r = read(fd, buf, sizeof(buf) - 1);
-        close(fd);
-        if (r > 0) {
-            buf[r] = '\0';
-            present = (strchr(buf, '[') != NULL);
-        }
-    }
-    if (present != g_box.audio_present) {
-        g_box.audio_present = present;
-        render_request();
-    }
-}
-
 struct audio_dev {
     uint32_t id;
     struct pw_proxy *proxy;
@@ -1164,13 +1162,14 @@ struct audio_dev {
  * device/state-routes.lua hook -> ~/.local/state/wireplumber/default-routes);
  * setting the node's own Props is lost on restart for such devices. */
 #define PW_MAX_HWDEVICES 32
-#define PW_MAX_ROUTES 16
+#define PW_MAX_ROUTES 32
 
 struct audio_route {
     int index;                   /* SPA_PARAM_ROUTE_index */
     int direction;               /* SPA_DIRECTION_INPUT/OUTPUT, -1 unknown */
     int device;                  /* SPA_PARAM_ROUTE_device, -1 unknown */
     int profile;                 /* SPA_PARAM_ROUTE_profile, -1 unknown */
+    int available;               /* SPA_PARAM_AVAILABILITY_*, -1 unknown */
     int channels;                /* channel count in the route's props */
 };
 
@@ -1191,7 +1190,12 @@ static struct {
     struct spa_hook registry_listener;
     struct pw_metadata *metadata;
     uint32_t metadata_id;
+    uint32_t metadata_pending_id;      /* replacement announced while the
+                                          old metadata is still bound */
+    uint32_t metadata_pending_version;
     struct spa_hook metadata_listener;
+    _Atomic int dropped_globals;       /* a global was dropped at cap;
+                                          triggers a registry replay */
     struct audio_dev devices[PW_MAX_DEVICES];
     struct audio_hwdev hwdevices[PW_MAX_HWDEVICES];
     _Atomic int n_devices;
@@ -1239,14 +1243,34 @@ metadata_event_property(void *data, uint32_t subject, const char *key,
                         const char *type, const char *value)
 {
     (void)data; (void)subject; (void)type;
-    if (!key || !value) return 0;
+    /* A deleted property arrives with value == NULL and a cleared subject
+     * with key == NULL: both must invalidate the cached defaults, or the
+     * snapshot keeps matching a device that is no longer default. */
+    if (!key) {
+        g_pw.default_sink_valid = 0;
+        g_pw.default_source_valid = 0;
+        g_pw.default_sink_json[0] = '\0';
+        g_pw.default_source_json[0] = '\0';
+        render_request();
+        return 0;
+    }
     if (strcmp(key, "default.audio.sink") == 0) {
-        snprintf(g_pw.default_sink_json, sizeof(g_pw.default_sink_json), "%s", value);
-        g_pw.default_sink_valid = 1;
+        if (!value) {
+            g_pw.default_sink_valid = 0;
+            g_pw.default_sink_json[0] = '\0';
+        } else {
+            snprintf(g_pw.default_sink_json, sizeof(g_pw.default_sink_json), "%s", value);
+            g_pw.default_sink_valid = 1;
+        }
         render_request();
     } else if (strcmp(key, "default.audio.source") == 0) {
-        snprintf(g_pw.default_source_json, sizeof(g_pw.default_source_json), "%s", value);
-        g_pw.default_source_valid = 1;
+        if (!value) {
+            g_pw.default_source_valid = 0;
+            g_pw.default_source_json[0] = '\0';
+        } else {
+            snprintf(g_pw.default_source_json, sizeof(g_pw.default_source_json), "%s", value);
+            g_pw.default_source_valid = 1;
+        }
         render_request();
     }
     return 0;
@@ -1270,6 +1294,30 @@ static const struct pw_core_events core_events = {
     .error = core_event_error,
 };
 
+/* Bind the "default" metadata object. If one is already bound, remember
+ * the replacement instead of dropping it: globals arrive in no guaranteed
+ * order, and the old object's removal is where the pending id binds. */
+static void
+pw_bind_metadata(uint32_t id, uint32_t version)
+{
+    if (g_pw.metadata) {
+        if (id != g_pw.metadata_id) {
+            g_pw.metadata_pending_id = id;
+            g_pw.metadata_pending_version = version;
+        }
+        return;
+    }
+    g_pw.metadata = (struct pw_metadata *)pw_registry_bind(
+        g_pw.registry, id, PW_TYPE_INTERFACE_Metadata,
+        version < PW_VERSION_METADATA ? version : PW_VERSION_METADATA, 0);
+    if (g_pw.metadata) {
+        g_pw.metadata_id = id;
+        spa_zero(g_pw.metadata_listener);
+        pw_metadata_add_listener(g_pw.metadata, &g_pw.metadata_listener,
+                                 &metadata_events, NULL);
+    }
+}
+
 static void
 registry_event_global(void *data, uint32_t id, uint32_t permissions,
                       const char *type, uint32_t version,
@@ -1286,7 +1334,14 @@ registry_event_global(void *data, uint32_t id, uint32_t permissions,
         else if (strcmp(mc, "Audio/Source") == 0) is_sink = 0;
         else return;
 
-        if (g_pw.n_devices >= PW_MAX_DEVICES) return;
+        /* Already bound (registry replay after a cap drop re-announces
+         * every global): never double-add. */
+        for (int i = 0; i < g_pw.n_devices; i++)
+            if (g_pw.devices[i].id == id) return;
+        if (g_pw.n_devices >= PW_MAX_DEVICES) {
+            g_pw.dropped_globals = 1;
+            return;
+        }
         struct audio_dev *d = &g_pw.devices[g_pw.n_devices];
         memset(d, 0, sizeof(*d));
         d->id = id;
@@ -1341,7 +1396,12 @@ registry_event_global(void *data, uint32_t id, uint32_t permissions,
             const char *mc = spa_dict_lookup(props, PW_KEY_MEDIA_CLASS);
             if (mc && strcmp(mc, "Audio/Device") != 0) return;
         }
-        if (g_pw.n_hwdevices >= PW_MAX_HWDEVICES) return;
+        for (int i = 0; i < g_pw.n_hwdevices; i++)
+            if (g_pw.hwdevices[i].id == id) return;
+        if (g_pw.n_hwdevices >= PW_MAX_HWDEVICES) {
+            g_pw.dropped_globals = 1;
+            return;
+        }
         struct audio_hwdev *hw = &g_pw.hwdevices[g_pw.n_hwdevices];
         memset(hw, 0, sizeof(*hw));
         hw->id = id;
@@ -1369,16 +1429,7 @@ registry_event_global(void *data, uint32_t id, uint32_t permissions,
         if (!props) return;
         const char *mn = spa_dict_lookup(props, PW_KEY_METADATA_NAME);
         if (!mn || strcmp(mn, "default") != 0) return;
-        if (g_pw.metadata) return;
-        g_pw.metadata = (struct pw_metadata *)pw_registry_bind(
-            g_pw.registry, id, type,
-            version < PW_VERSION_METADATA ? version : PW_VERSION_METADATA, 0);
-        if (g_pw.metadata) {
-            g_pw.metadata_id = id;
-            spa_zero(g_pw.metadata_listener);
-            pw_metadata_add_listener(g_pw.metadata, &g_pw.metadata_listener,
-                                     &metadata_events, NULL);
-        }
+        pw_bind_metadata(id, version);
         return;
     }
 }
@@ -1397,6 +1448,14 @@ registry_event_global_remove(void *data, uint32_t id)
         g_pw.metadata_id = 0;
         g_pw.default_sink_valid = 0;
         g_pw.default_source_valid = 0;
+        /* A replacement announced while this one was still bound binds
+         * now; without this it was dropped forever. */
+        if (g_pw.metadata_pending_id && g_pw.metadata_pending_id != id) {
+            uint32_t pid = g_pw.metadata_pending_id;
+            uint32_t pver = g_pw.metadata_pending_version;
+            g_pw.metadata_pending_id = 0;
+            pw_bind_metadata(pid, pver);
+        }
         render_request();
         return;
     }
@@ -1580,6 +1639,7 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
     uint32_t body_size = (uint32_t)(param->size - sizeof(struct spa_pod_object_body));
 
     int r_index = -1, r_direction = -1, r_device = -1, r_profile = -1, r_channels = 0;
+    int r_available = -1;
 
     uint32_t off = 0;
     while (off + 8 <= body_size) {
@@ -1595,6 +1655,7 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
         if ((prop->key == SPA_PARAM_ROUTE_index ||
              prop->key == SPA_PARAM_ROUTE_direction ||
              prop->key == SPA_PARAM_ROUTE_device ||
+             prop->key == SPA_PARAM_ROUTE_available ||
              prop->key == SPA_PARAM_ROUTE_profile) &&
             (prop->value.type == SPA_TYPE_Int || prop->value.type == SPA_TYPE_Id)) {
             if (value_size >= sizeof(uint32_t)) {
@@ -1602,6 +1663,7 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
                 if (prop->key == SPA_PARAM_ROUTE_index) r_index = v;
                 else if (prop->key == SPA_PARAM_ROUTE_direction) r_direction = v;
                 else if (prop->key == SPA_PARAM_ROUTE_device) r_device = v;
+                else if (prop->key == SPA_PARAM_ROUTE_available) r_available = v;
                 else r_profile = v;
             }
         } else if (prop->key == SPA_PARAM_ROUTE_props &&
@@ -1660,11 +1722,13 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
         r->direction = -1;
         r->device = -1;
         r->profile = -1;
+        r->available = -1;
         r->channels = 0;
     }
     if (r_direction >= 0) r->direction = r_direction;
     if (r_device >= 0) r->device = r_device;
     if (r_profile >= 0) r->profile = r_profile;
+    if (r_available >= 0) r->available = r_available;
     if (r_channels > 0) r->channels = r_channels;
     render_request();
 }
@@ -1715,6 +1779,7 @@ audio_snapshot(struct audio_snapshot *snap)
         snprintf(it->desc, sizeof(it->desc), "%s", d->desc);
         it->is_sink = d->is_sink;
         it->dev_idx = i;
+        it->id = d->id;
         if (d->is_sink && default_sink[0] && strcmp(default_sink, d->name) == 0) {
             it->is_default = 1;
             if (best_sink < 0) best_sink = i;
@@ -1723,6 +1788,7 @@ audio_snapshot(struct audio_snapshot *snap)
             if (best_source < 0) best_source = i;
         }
     }
+    snap->n_items = g_pw.n_devices;
     if (best_sink < 0)
         for (int i = 0; i < g_pw.n_devices; i++)
             if (g_pw.devices[i].is_sink) { best_sink = i; break; }
@@ -1857,6 +1923,9 @@ pw_disconnect(void)
         g_pw.metadata = NULL;
         g_pw.metadata_id = 0;
     }
+    g_pw.metadata_pending_id = 0;
+    g_pw.metadata_pending_version = 0;
+    g_pw.dropped_globals = 0;
     pw_drop_core();
 
     g_pw.default_sink_valid = 0;
@@ -1867,10 +1936,50 @@ pw_disconnect(void)
     pw_thread_loop_unlock(g_pw.thread_loop);
 }
 
+/* Re-create the registry proxy so the server replays every global. Used
+ * after a global had to be dropped at cap (see registry_event_global):
+ * already-bound objects are deduped by id in the handlers, and the
+ * dropped ones bind now that slots have freed. */
+static void
+pw_registry_replay(void)
+{
+    pw_thread_loop_lock(g_pw.thread_loop);
+    if (g_pw.registry) {
+        spa_hook_remove(&g_pw.registry_listener);
+        pw_proxy_destroy((struct pw_proxy *)g_pw.registry);
+        g_pw.registry = NULL;
+    }
+    if (g_pw.core) {
+        g_pw.registry = pw_core_get_registry(g_pw.core, PW_VERSION_REGISTRY, 0);
+        if (g_pw.registry) {
+            spa_zero(g_pw.registry_listener);
+            pw_registry_add_listener(g_pw.registry, &g_pw.registry_listener,
+                                     &registry_events, NULL);
+        } else {
+            g_pw.core_dead = 1;
+        }
+    }
+    pw_thread_loop_unlock(g_pw.thread_loop);
+}
+
 static void
 pw_reconnect_check(void)
 {
-    if (g_pw.connected && !g_pw.core_dead) return;
+    if (g_pw.connected && !g_pw.core_dead) {
+        if (g_pw.dropped_globals) {
+            /* Cooldown: if we are genuinely over cap, the replay drops
+             * again and re-arms the flag -- don't churn the registry
+             * every tick (2 s) forever. */
+            static int64_t last_replay = 0;
+            int64_t now = now_ms();
+            if (now - last_replay >= 30000) {
+                last_replay = now;
+                g_pw.dropped_globals = 0;
+                pw_registry_replay();
+            }
+        }
+        return;
+    }
 
     int64_t now = now_ms();
     if (now < g_pw.retry_at_ms) return;
@@ -1913,6 +2022,33 @@ pw_shutdown(void)
     if (g_pw.pw_inited) {
         pw_deinit();
         g_pw.pw_inited = 0;
+    }
+}
+
+/* Defined here, after g_pw: prefers PW's own sink/source counts so
+ * PW-only devices (loopback/null sinks, invisible in /proc) count as
+ * present; /proc/asound/cards is only the disconnected fallback. */
+static void
+audio_update(void)
+{
+    int present = 0;
+    if (g_pw.connected) {
+        present = (g_pw.n_sinks + g_pw.n_sources > 0);
+    } else {
+        int fd = open("/proc/asound/cards", O_RDONLY);
+        if (fd >= 0) {
+            char buf[512];
+            ssize_t r = read(fd, buf, sizeof(buf) - 1);
+            close(fd);
+            if (r > 0) {
+                buf[r] = '\0';
+                present = (strchr(buf, '[') != NULL);
+            }
+        }
+    }
+    if (present != g_box.audio_present) {
+        g_box.audio_present = present;
+        render_request();
     }
 }
 #ifdef JTLAB_DEBUG
@@ -2202,6 +2338,54 @@ app_add(const char *name, const char *exec, const char *icon, const char *deskto
     a->icon = NULL;
     a->terminal = terminal;
     g_app.n_apps++;
+}
+
+/* Update an existing entry in place (same desktop_id): inotify reloads
+ * re-parse edited .desktop files, and app_add's duplicate check would
+ * otherwise discard every change until restart. Returns 1 when the id
+ * was found (updated, or kept on OOM) so the caller must not add it
+ * again; 0 when there is no such entry. */
+static int
+app_update(const char *name, const char *exec, const char *icon,
+           const char *desktop_id, const char *wm_class, int terminal)
+{
+    if (!desktop_id || !desktop_id[0] || !name || !name[0] || !exec || !exec[0])
+        return 0;
+    for (int i = 0; i < g_app.n_apps; i++) {
+        struct app_entry *a = &g_app.apps[i];
+        if (!a->desktop_id || strcmp(a->desktop_id, desktop_id) != 0)
+            continue;
+        char *s_name = strdup(name);
+        char *s_exec = strdup(exec);
+        char *s_icon = (icon && icon[0]) ? strdup(icon) : NULL;
+        char *s_wm = (wm_class && wm_class[0]) ? strdup(wm_class) : NULL;
+        if (!s_name || !s_exec || ((icon && icon[0]) && !s_icon) ||
+            ((wm_class && wm_class[0]) && !s_wm)) {
+            free(s_name);
+            free(s_exec);
+            free(s_icon);
+            free(s_wm);
+            return 1;
+        }
+        int icon_changed = (!a->icon_name != !s_icon) ||
+            (a->icon_name && s_icon && strcmp(a->icon_name, s_icon) != 0);
+        free(a->name);
+        free(a->exec);
+        free(a->icon_name);
+        free(a->wm_class);
+        a->name = s_name;
+        a->exec = s_exec;
+        a->icon_name = s_icon;
+        a->wm_class = s_wm;
+        a->terminal = terminal;
+        if (icon_changed && a->icon) {
+            /* apps_load_icons() reloads lazily on the next refresh. */
+            cairo_surface_destroy(a->icon);
+            a->icon = NULL;
+        }
+        return 1;
+    }
+    return 0;
 }
 
 static int
@@ -2722,6 +2906,7 @@ apps_data_dirs(const char **dirs, int max)
 
 static void menu_filter_update(void);
 static void pinned_save(void);
+static void mid_pinned_save(void);
 
 static void
 pinned_drop(int p)
@@ -2755,6 +2940,26 @@ app_drop(int k)
     }
     g_app.n_pinned = w;
 
+    /* mid_pinned holds the same kind of raw indices: remap it too, or
+     * every pin after k points at the wrong app (and a pin on the last
+     * app dangles into the freed slot past n_apps). */
+    int mw = 0;
+    int dropped_mid = 0;
+    for (int p = 0; p < g_app.n_mid_pinned; p++) {
+        if (g_app.mid_pinned[p] == k) { dropped_mid = 1; continue; }
+        if (g_app.mid_pinned[p] > k) g_app.mid_pinned[p]--;
+        g_app.mid_pinned[mw++] = g_app.mid_pinned[p];
+    }
+    g_app.n_mid_pinned = mw;
+    if (dropped_mid)
+        mid_pinned_save();
+
+    /* Hover indices are positions/indices into these arrays; drop them
+     * rather than highlight the wrong row until the next motion. */
+    g_pointer.hover_menu_idx = -1;
+    g_pointer.hover_pinned_idx = -1;
+    g_pointer.hover_mid_pinned_idx = -1;
+
     if (g_cpop.open) {
         if (g_cpop.app_idx == k)
             cpop_close();
@@ -2781,7 +2986,15 @@ apps_scan_load(void)
 {
     const char *dirs[8];
     int ndirs = apps_data_dirs(dirs, 8);
-    char (*seen)[256] = NULL;
+    /* Ids encountered this scan, with whether the file was a visible,
+     * valid launcher entry. `visible` is what the prune loop keeps:
+     * Hidden/NoDisplay/malformed files record an id (masking lower-
+     * priority duplicates) but must not keep an old entry alive. */
+    struct seen_entry {
+        char id[256];
+        int visible;
+    };
+    struct seen_entry *seen = NULL;
     int n_seen = 0, seen_cap = 0;
     int seen_ok = 1;
     for (int d = 0; d < ndirs; d++) {
@@ -2801,7 +3014,7 @@ apps_scan_load(void)
 
             if (n_seen == seen_cap) {
                 int nc = seen_cap ? seen_cap * 2 : 128;
-                char (*ns)[256] = realloc(seen, (size_t)nc * sizeof(*ns));
+                struct seen_entry *ns = realloc(seen, (size_t)nc * sizeof(*ns));
                 if (ns) {
                     seen = ns;
                     seen_cap = nc;
@@ -2812,8 +3025,6 @@ apps_scan_load(void)
             char desktop_id[256];
             snprintf(desktop_id, sizeof(desktop_id), "%.*s",
                      (int)(len - 8), ent->d_name);
-            if (seen_ok && n_seen < seen_cap)
-                snprintf(seen[n_seen++], sizeof(seen[0]), "%s", desktop_id);
 
             char line[256];
             char name[256] = {0};
@@ -2821,6 +3032,7 @@ apps_scan_load(void)
             char icon_name[256] = {0};
             char wm_class[256] = {0};
             int terminal = 0;
+            int hidden = 0;
             int in_desktop_entry = 0;
 
             while (fgets(line, sizeof(line), f)) {
@@ -2841,18 +3053,41 @@ apps_scan_load(void)
                 else if (strncmp(line, "StartupWMClass=", 15) == 0 && !wm_class[0])
                     strncpy(wm_class, line + 15, sizeof(wm_class) - 1);
                 else if (strncmp(line, "NoDisplay=", 10) == 0) {
-                    if (strcmp(line + 10, "true") == 0) goto next;
+                    if (strcmp(line + 10, "true") == 0) hidden = 1;
                 }
                 else if (strncmp(line, "Hidden=", 7) == 0) {
-                    if (strcmp(line + 7, "true") == 0) goto next;
+                    if (strcmp(line + 7, "true") == 0) hidden = 1;
                 }
                 else if (strncmp(line, "Terminal=", 9) == 0) {
                     if (strcmp(line + 9, "true") == 0) terminal = 1;
                 }
             }
-            if (name[0] && exec_cmd[0])
-                app_add(name, exec_cmd, icon_name, desktop_id, wm_class, terminal);
-    next:
+            {
+                /* First occurrence in directory-priority order wins;
+                 * later duplicates in this scan are ignored entirely
+                 * (including masking by a hidden higher-priority file). */
+                int already = 0;
+                int visible = (!hidden && name[0] && exec_cmd[0]);
+                if (seen_ok) {
+                    for (int k = 0; k < n_seen; k++) {
+                        if (strcmp(seen[k].id, desktop_id) == 0) {
+                            already = 1;
+                            break;
+                        }
+                    }
+                }
+                if (!already && seen_ok && n_seen < seen_cap) {
+                    snprintf(seen[n_seen].id, sizeof(seen[n_seen].id), "%s", desktop_id);
+                    seen[n_seen].visible = visible;
+                    n_seen++;
+                }
+                /* In-place edits on reload update the existing entry;
+                 * app_add only for genuinely new ids. */
+                if (visible && !already &&
+                    !app_update(name, exec_cmd, icon_name, desktop_id,
+                                wm_class, terminal))
+                    app_add(name, exec_cmd, icon_name, desktop_id, wm_class, terminal);
+            }
             fclose(f);
         }
         closedir(dir);
@@ -2862,9 +3097,11 @@ apps_scan_load(void)
         for (int i = 0; i < g_app.n_apps; i++) {
             if (!g_app.apps[i].desktop_id) continue;
             int exists = 0;
-            for (int k = 0; k < n_seen && !exists; k++) {
-                if (strcmp(seen[k], g_app.apps[i].desktop_id) == 0)
-                    exists = 1;
+            for (int k = 0; k < n_seen; k++) {
+                if (strcmp(seen[k].id, g_app.apps[i].desktop_id) == 0) {
+                    exists = seen[k].visible;
+                    break;
+                }
             }
             if (exists) continue;
             app_drop(i);
@@ -2881,17 +3118,34 @@ apps_scan(void)
     qsort(g_app.apps, (size_t)g_app.n_apps, sizeof(*g_app.apps), app_compare);
 }
 
+/* (Re-)arm watches for every data dir that does not currently have
+ * one. Directories may not exist at startup (flatpak exports) and a
+ * deleted/recreated dir loses its watch (IN_IGNORED); both cases are
+ * retried here instead of being silently unwatched forever. */
+static void
+apps_watch_arm(void)
+{
+    if (g_app.apps_fd < 0) return;
+    const char *dirs[8];
+    int ndirs = apps_data_dirs(dirs, 8);
+    g_app.apps_ndirs = ndirs;
+    for (int d = 0; d < ndirs; d++) {
+        if (g_app.apps_wd[d] >= 0) continue;
+        g_app.apps_wd[d] = inotify_add_watch(g_app.apps_fd, dirs[d],
+                          IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO |
+                          IN_DELETE | IN_MOVED_FROM |
+                          IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF);
+    }
+}
+
 static void
 apps_watch_init(void)
 {
-    const char *dirs[8];
-    int ndirs = apps_data_dirs(dirs, 8);
+    for (int d = 0; d < 8; d++)
+        g_app.apps_wd[d] = -1;
     g_app.apps_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     if (g_app.apps_fd < 0) return;
-    for (int d = 0; d < ndirs; d++)
-        inotify_add_watch(g_app.apps_fd, dirs[d],
-                          IN_CREATE | IN_CLOSE_WRITE | IN_MOVED_TO |
-                          IN_DELETE | IN_MOVED_FROM);
+    apps_watch_arm();
 }
 
 static void
@@ -2905,10 +3159,27 @@ apps_refresh(void)
 static void
 apps_watch_handle(void)
 {
+    /* Parse the events (instead of merely draining) so a dropped watch
+     * (IN_IGNORED) is noticed and re-armed below. */
     char buf[4096];
     ssize_t n;
-    while ((n = read(g_app.apps_fd, buf, sizeof(buf))) > 0)
-        ;
+    while ((n = read(g_app.apps_fd, buf, sizeof(buf))) > 0) {
+        char *p = buf;
+        char *end = buf + n;
+        while (p + (ssize_t)sizeof(struct inotify_event) <= end) {
+            /* via void* like the pod walker: buf is suitably aligned
+             * (kernel-written records), keep -Wcast-align=strict quiet. */
+            const void *eraw = p;
+            const struct inotify_event *ev = eraw;
+            if (ev->mask & IN_IGNORED) {
+                for (int d = 0; d < g_app.apps_ndirs; d++)
+                    if (g_app.apps_wd[d] == ev->wd)
+                        g_app.apps_wd[d] = -1;
+            }
+            p += sizeof(struct inotify_event) + ev->len;
+        }
+    }
+    apps_watch_arm();
     apps_scan_load();
     apps_refresh();
 }
@@ -3673,7 +3944,7 @@ tray_item_call(struct tray_item *it, const char *method, int x, int y)
 {
     if (!it || !it->proxy) return;
     g_dbus_proxy_call(it->proxy, method, g_variant_new("(ii)", x, y),
-                      G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+                      G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
                       tray_call_finish, NULL);
     g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
 }
@@ -3928,7 +4199,7 @@ tray_menu_fetch(void)
     g_tm.gen++;
     g_dbus_connection_call(g_sni.dbus_conn, g_tm.bus, g_tm.path,
         "com.canonical.dbusmenu", "GetLayout", params,
-        NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
         tray_menu_fetch_done, GUINT_TO_POINTER(g_tm.gen));
     g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
 }
@@ -4021,7 +4292,7 @@ tray_menu_click(int row_idx)
     GVariant *args = g_variant_new("(isvu)", e->id, "clicked", data, (guint)0);
     g_dbus_connection_call(g_sni.dbus_conn, g_tm.bus, g_tm.path,
         "com.canonical.dbusmenu", "Event", args,
-        NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, tray_menu_event_done, NULL);
+        NULL, G_DBUS_CALL_FLAGS_NONE, 5000, NULL, tray_menu_event_done, NULL);
     g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
 }
 
@@ -4097,7 +4368,7 @@ tray_item_fetch_props(struct tray_item *it)
     if (!it || !it->proxy) return;
     g_dbus_proxy_call(it->proxy, "org.freedesktop.DBus.Properties.GetAll",
                       g_variant_new("(s)", "org.kde.StatusNotifierItem"),
-                      G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+                      G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
                       tray_item_fetch_props_done, tray_async_new(it));
 }
 
@@ -4145,15 +4416,26 @@ tray_item_vanished(GDBusConnection *connection, const char *name,
     char id[512];
     snprintf(id, sizeof(id), "%s", it->id);
     int idx = (int)(it - g_tray);
+    int old_last = g_sni.n_tray - 1;
     tray_item_destroy(it);
     if (idx < g_sni.n_tray - 1)
         g_tray[idx] = g_tray[g_sni.n_tray - 1];
     g_sni.n_tray--;
     g_pointer.hover_tray = -1;
+    /* The tray menu anchors by index: follow the swap, or close it when
+     * the item it belongs to is the one that vanished. */
+    if (g_tm.open) {
+        if (g_tm.tray_idx == idx)
+            tray_menu_close();
+        else if (g_tm.tray_idx == old_last)
+            g_tm.tray_idx = idx;
+    }
     if (g_sni.dbus_conn) {
+        GVariant *v = g_variant_new("(s)", id);
         g_dbus_connection_emit_signal(g_sni.dbus_conn, NULL, "/StatusNotifierWatcher",
             "org.kde.StatusNotifierWatcher", "StatusNotifierItemUnregistered",
-            g_variant_new("(s)", id), NULL);
+            v, NULL);
+        g_variant_unref(v);
     }
     render_request();
 }
@@ -4177,11 +4459,16 @@ tray_emit_props_changed(GDBusConnection *conn)
     g_variant_builder_add(&props, "{sv}", "RegisteredStatusNotifierItems",
                           tray_ids_variant());
     g_variant_builder_init(&invalid, G_VARIANT_TYPE("as"));
+    /* emit_signal takes parameters transfer-none: unref our variant
+     * afterwards, and clear the builders (they hold refs to the
+     * children tray_ids_variant() handed over). */
+    GVariant *v = g_variant_new("(sa{sv}as)", "org.kde.StatusNotifierWatcher",
+                                &props, &invalid);
     g_dbus_connection_emit_signal(conn, NULL, "/StatusNotifierWatcher",
-        "org.freedesktop.DBus.Properties", "PropertiesChanged",
-        g_variant_new("(sa{sv}as)", "org.kde.StatusNotifierWatcher",
-                      &props, &invalid),
-        NULL);
+        "org.freedesktop.DBus.Properties", "PropertiesChanged", v, NULL);
+    g_variant_unref(v);
+    g_variant_builder_clear(&props);
+    g_variant_builder_clear(&invalid);
 }
 
 static const char *
@@ -4262,9 +4549,11 @@ tray_watcher_method_call(GDBusConnection *connection, const char *sender,
             g_variant_get(parameters, "(&s)", &arg);
         const char *id = tray_register(sender, arg);
         if (id) {
+            GVariant *v = g_variant_new("(s)", id);
             g_dbus_connection_emit_signal(connection, NULL, "/StatusNotifierWatcher",
                 "org.kde.StatusNotifierWatcher", "StatusNotifierItemRegistered",
-                g_variant_new("(s)", id), NULL);
+                v, NULL);
+            g_variant_unref(v);
             tray_emit_props_changed(connection);
         }
         g_dbus_method_invocation_return_value(invocation, NULL);
@@ -4384,6 +4673,10 @@ tray_shutdown(void)
     g_sni.n_tray = 0;
     if (g_sni.owner) g_bus_unown_name(g_sni.owner);
     g_sni.owner = 0;
+    /* Before the connection goes: notif_shutdown() unregisters its
+     * object on g_sni.dbus_conn and would skip that with the pointer
+     * already NULL. */
+    notif_shutdown();
     if (g_sni.dbus_conn) {
         if (g_sni.obj_reg)
             g_dbus_connection_unregister_object(g_sni.dbus_conn, g_sni.obj_reg);
@@ -4391,7 +4684,6 @@ tray_shutdown(void)
         g_sni.dbus_conn = NULL;
     }
     if (g_sni.node) { g_dbus_node_info_unref(g_sni.node); g_sni.node = NULL; }
-    notif_shutdown();
     if (g_sni.glib_ctx) {
         g_main_context_pop_thread_default(g_sni.glib_ctx);
         g_main_context_unref(g_sni.glib_ctx);
@@ -4430,11 +4722,38 @@ render_due(void)
             !g_bar.osk_frame_pending);
 }
 
+/* Fds currently registered with main_epoll_fd by glib_epoll_poll().
+ * GLib drops fds from its poll set when sources die; without DEL here
+ * the kernel keeps those files (and stale fd numbers) alive forever. */
+#define EPOLL_TRACKED_MAX 256
+static int g_epoll_tracked[EPOLL_TRACKED_MAX];
+static int g_epoll_tracked_n;
+
+static int
+epoll_fd_in_set(int fd, GPollFD *ufds, guint nfds)
+{
+    for (guint i = 0; i < nfds; i++)
+        if (ufds[i].fd == fd) return 1;
+    return 0;
+}
+
 static gint
 glib_epoll_poll(GPollFD *ufds, guint nfds, gint timeout_ms)
 {
     if (g_sni.main_epoll_fd < 0)
         return g_poll(ufds, nfds, timeout_ms);
+
+    /* Deregister whatever GLib no longer polls, then refresh the set. */
+    int kept = 0;
+    for (int i = 0; i < g_epoll_tracked_n; i++) {
+        int fd = g_epoll_tracked[i];
+        if (epoll_fd_in_set(fd, ufds, nfds)) {
+            g_epoll_tracked[kept++] = fd;
+        } else {
+            epoll_ctl(g_sni.main_epoll_fd, EPOLL_CTL_DEL, fd, NULL);
+        }
+    }
+    g_epoll_tracked_n = kept;
 
     for (guint i = 0; i < nfds; i++) {
         uint32_t ev = 0;
@@ -4443,9 +4762,17 @@ glib_epoll_poll(GPollFD *ufds, guint nfds, gint timeout_ms)
         if (ufds[i].events & G_IO_HUP) ev |= EPOLLHUP;
         if (ufds[i].events & G_IO_ERR) ev |= EPOLLERR;
         struct epoll_event ge = { .events = ev, .data.fd = ufds[i].fd };
-        if (epoll_ctl(g_sni.main_epoll_fd, EPOLL_CTL_ADD, ufds[i].fd, &ge) < 0 &&
+        if (ufds[i].fd >= 0 &&
+            epoll_ctl(g_sni.main_epoll_fd, EPOLL_CTL_ADD, ufds[i].fd, &ge) < 0 &&
             errno == EEXIST)
             epoll_ctl(g_sni.main_epoll_fd, EPOLL_CTL_MOD, ufds[i].fd, &ge);
+        if (ufds[i].fd >= 0 && g_epoll_tracked_n < EPOLL_TRACKED_MAX) {
+            int seen = 0;
+            for (int k = 0; k < g_epoll_tracked_n; k++)
+                if (g_epoll_tracked[k] == ufds[i].fd) { seen = 1; break; }
+            if (!seen)
+                g_epoll_tracked[g_epoll_tracked_n++] = ufds[i].fd;
+        }
     }
 
     while (wl_display_prepare_read(g_wl.display) != 0)
@@ -5448,12 +5775,14 @@ gpopup_preview_destroy(struct gpopup_preview *p)
     }
     if (p->frame) { ext_image_copy_capture_frame_v1_destroy(p->frame); p->frame = NULL; }
     if (p->session) { ext_image_copy_capture_session_v1_destroy(p->session); p->session = NULL; }
+    /* The cairo surface wraps pool.data without copying: destroy it
+     * before the mapping it points into goes away. */
+    if (p->surface) { cairo_surface_destroy(p->surface); p->surface = NULL; }
     if (p->pool.buffer) { wl_buffer_destroy(p->pool.buffer); p->pool.buffer = NULL; }
     if (p->pool.wl_pool) { wl_shm_pool_destroy(p->pool.wl_pool); p->pool.wl_pool = NULL; }
     if (p->pool.data && p->pool.data != MAP_FAILED) { munmap(p->pool.data, p->pool.size); p->pool.data = NULL; }
     if (p->pool.fd >= 0) { close(p->pool.fd); p->pool.fd = -1; }
     p->pool.size = 0;
-    if (p->surface) { cairo_surface_destroy(p->surface); p->surface = NULL; }
     free(p);
 }
 
@@ -5552,7 +5881,8 @@ gpopup_preview_frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f
     p->pending = 0;
     p->failed = 0;
 
-    if (p->pool.data && p->width > 0 && p->height > 0) {
+    if (p->pool.data && p->pool.data != MAP_FAILED &&
+        p->width > 0 && p->height > 0) {
         if (p->surface) cairo_surface_destroy(p->surface);
         int stride = (int)p->width * 4;
         p->surface = cairo_image_surface_create_for_data(
@@ -5651,16 +5981,33 @@ gpopup_preview_session_done(void *data, struct ext_image_copy_capture_session_v1
 
     size_t stride = (size_t)p->width * 4;
     size_t size = stride * p->height;
-    if (p->pool.size < size || !p->pool.buffer) {
+    /* Rebuild on any mismatch, not just growth: a window that shrinks (or
+     * a session that changes format) must not keep the old-sized buffer,
+     * which the protocol forbids attaching to frames of the new size. */
+    if (p->pool.size < size || !p->pool.buffer ||
+        p->buf_width != p->width || p->buf_height != p->height ||
+        p->buf_format != p->shm_format) {
+        /* A frame from the previous constraint batch may still be in
+         * flight against the old buffer: cancel it before destroying
+         * the buffer underneath it. */
+        if (p->pending && p->frame) {
+            ext_image_copy_capture_frame_v1_destroy(p->frame);
+            p->frame = NULL;
+            p->pending = 0;
+        }
         if (p->surface) { cairo_surface_destroy(p->surface); p->surface = NULL; }
         if (p->pool.buffer) { wl_buffer_destroy(p->pool.buffer); p->pool.buffer = NULL; }
         if (p->pool.wl_pool) { wl_shm_pool_destroy(p->pool.wl_pool); p->pool.wl_pool = NULL; }
         if (p->pool.data && p->pool.data != MAP_FAILED) { munmap(p->pool.data, p->pool.size); p->pool.data = NULL; }
         if (p->pool.fd >= 0) { close(p->pool.fd); p->pool.fd = -1; }
+        p->buf_width = p->buf_height = p->buf_format = 0;
         if (shm_pool_init(&p->pool, size) < 0) { p->failed = 1; return; }
         p->pool.buffer = shm_pool_create_buffer(&p->pool, (int)p->width, (int)p->height,
                                                 (int)stride, p->shm_format);
         if (!p->pool.buffer) { p->failed = 1; return; }
+        p->buf_width = p->width;
+        p->buf_height = p->height;
+        p->buf_format = p->shm_format;
     }
 
     p->failed = 0;
@@ -6239,7 +6586,12 @@ gpopup_open_jk_preview(void)
             count++;
         }
     }
-    if (count == 0) return;
+    if (count == 0) {
+        /* Last window closed under the preview: close the popup instead
+         * of leaving it open on the dead window's last surface. */
+        gpopup_close();
+        return;
+    }
     if (!(g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
           g_gpopup.focus_on_leave_idx >= 0))
         close_siblings_for_popup();
@@ -6600,6 +6952,7 @@ pw_set_route_props(struct audio_dev *d, int have_linear, float linear, int muted
     for (int i = 0; i < hw->n_routes; i++) {
         const struct audio_route *r = &hw->routes[i];
         if (r->direction != want_direction || r->device < 0) continue;
+        if (r->available == SPA_PARAM_AVAILABILITY_no) continue;
         if (d->card_profile_device >= 0 &&
             r->device != d->card_profile_device)
             continue;
@@ -6731,18 +7084,26 @@ pw_set_mute(int muted)
     pw_thread_loop_unlock(g_pw.thread_loop);
 }
 
+/* Resolve by PW node id, not by array index: indices shift when devices
+ * are added/removed, and the click path works from a snapshot taken
+ * earlier. A stale index would silently persist the wrong device. */
 static void
-pw_set_default(int idx)
+pw_set_default(uint32_t node_id)
 {
-    struct audio_dev *d;
+    struct audio_dev *d = NULL;
     if (!g_pw.thread_loop) return;
 
     pw_thread_loop_lock(g_pw.thread_loop);
-    if (idx < 0 || idx >= g_pw.n_devices) {
+    for (int i = 0; i < g_pw.n_devices; i++) {
+        if (g_pw.devices[i].id == node_id) {
+            d = &g_pw.devices[i];
+            break;
+        }
+    }
+    if (!d) {
         pw_thread_loop_unlock(g_pw.thread_loop);
         return;
     }
-    d = &g_pw.devices[idx];
     char json[640];
     snprintf(json, sizeof(json), "{\"name\":\"%s\"}", d->name);
 
@@ -6765,14 +7126,18 @@ pw_set_default(int idx)
     pw_thread_loop_unlock(g_pw.thread_loop);
 }
 
+/* Row -> snapshot item index. Bounded by the snapshot's own item
+ * count, not by the live device count, which may have changed since
+ * the snapshot was taken. */
 static int
 volpop_row_to_dev(int row)
 {
     int want_sink = (g_volpop.tab == 0);
     int k = 0;
-    for (int i = 0; i < g_pw.n_devices; i++) {
-        if (g_box.vol_snap.items[i].is_sink != want_sink) continue;
-        if (k == row) return g_box.vol_snap.items[i].dev_idx;
+    for (int i = 0; i < g_box.vol_snap.n_items; i++) {
+        struct audio_snap_item *it = &g_box.vol_snap.items[i];
+        if (it->is_sink != want_sink) continue;
+        if (k == row) return it->dev_idx;
         k++;
     }
     return -1;
@@ -8506,9 +8871,11 @@ notif_remove_idx(int idx, uint32_t reason)
     g_n_notifs--;
     memset(&g_notifs[g_n_notifs], 0, sizeof(struct notif_entry));
     if (g_sni.dbus_conn) {
+        GVariant *v = g_variant_new("(uu)", id, reason);
         g_dbus_connection_emit_signal(g_sni.dbus_conn, NULL,
             "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
-            "NotificationClosed", g_variant_new("(uu)", id, reason), NULL);
+            "NotificationClosed", v, NULL);
+        g_variant_unref(v);
         g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
     }
     notif_store_save();
@@ -8534,9 +8901,11 @@ notif_clear_all(void)
     if (g_n_notifs == 0) return;
     if (g_sni.dbus_conn) {
         for (int i = 0; i < g_n_notifs; i++) {
+            GVariant *v = g_variant_new("(uu)", g_notifs[i].id, 2);
             g_dbus_connection_emit_signal(g_sni.dbus_conn, NULL,
                 "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
-                "NotificationClosed", g_variant_new("(uu)", g_notifs[i].id, 2), NULL);
+                "NotificationClosed", v, NULL);
+            g_variant_unref(v);
         }
         g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
     }
@@ -9512,6 +9881,7 @@ static struct {
     int dragging;
     int capturing;
     int capture_started;
+    struct shot_capture *capture;  /* in-flight capture, if any */
     struct shot_overlay *overlays[MAX_OUTPUTS];
     int n_overlays;
     struct shot_overlay *sel;
@@ -9521,6 +9891,7 @@ static struct {
 
 static void shot_overlay_render(struct shot_overlay *ov);
 static void shot_capture_start(void);
+static void shot_capture_free(struct shot_capture *cap);
 
 static void
 shot_overlay_destroy(struct shot_overlay *ov)
@@ -9545,6 +9916,14 @@ shot_overlay_destroy(struct shot_overlay *ov)
 static void
 shot_end(void)
 {
+    /* Abort an in-flight capture first: it is only reachable through
+     * its frame listener, so without this its completion handler would
+     * run later and tear down whatever session replaced this one. */
+    if (g_shot.capture) {
+        struct shot_capture *cap = g_shot.capture;
+        g_shot.capture = NULL;
+        shot_capture_free(cap);
+    }
     while (g_shot.n_overlays > 0)
         shot_overlay_destroy(g_shot.overlays[g_shot.n_overlays - 1]);
     memset(&g_shot, 0, sizeof(g_shot));
@@ -9579,6 +9958,10 @@ shot_capture_save(struct shot_capture *cap)
 
     if (x < 0) { w += x; x = 0; }
     if (y < 0) { h += y; y = 0; }
+    /* Origin beyond the capture (output resized since selection): the
+     * edge clamps below would leave w/h positive and copy from outside
+     * the pool. */
+    if (x >= cap->width || y >= cap->height) return 0;
     if (x < cap->width && x + w > cap->width) w = cap->width - x;
     if (y < cap->height && y + h > cap->height) h = cap->height - y;
     if (w <= 0 || h <= 0) return 0;
@@ -9632,6 +10015,7 @@ shot_capture_save(struct shot_capture *cap)
 static void
 shot_capture_free(struct shot_capture *cap)
 {
+    if (g_shot.capture == cap) g_shot.capture = NULL;
     if (cap->frame) {
         zwlr_screencopy_frame_v1_destroy(cap->frame);
         cap->frame = NULL;
@@ -9769,6 +10153,7 @@ shot_capture_start(void)
         return;
     }
     zwlr_screencopy_frame_v1_add_listener(cap->frame, &shot_capture_listener, cap);
+    g_shot.capture = cap;
     wl_display_flush(g_wl.display);
 }
 
@@ -11700,6 +12085,68 @@ art_cache_path(const char *url, char *out, size_t n)
     snprintf(out, n, "%s/art-%016llx.img", dir, (unsigned long long)h);
 }
 
+struct art_cache_entry {
+    char name[64];
+    time_t mtime;
+};
+
+static int
+art_cache_entry_cmp(const void *a, const void *b)
+{
+    const struct art_cache_entry *ea = a, *eb = b;
+    if (ea->mtime != eb->mtime)
+        return ea->mtime < eb->mtime ? 1 : -1;  /* newest first */
+    return strcmp(ea->name, eb->name);
+}
+
+/* Album art is cached per distinct URL and was never evicted: bound the
+ * directory to the newest ART_CACHE_KEEP covers. */
+#define ART_CACHE_KEEP 64
+
+static void
+art_cache_prune(const char *keep_path)
+{
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s", keep_path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = '\0';
+
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct art_cache_entry *ents = NULL;
+    int n = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (strncmp(de->d_name, "art-", 4) != 0) continue;
+        if (!strstr(de->d_name, ".img")) continue;
+        char path[640];
+        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 64;
+            struct art_cache_entry *ne = realloc(ents, (size_t)nc * sizeof(*ne));
+            if (!ne) break;
+            ents = ne;
+            cap = nc;
+        }
+        snprintf(ents[n].name, sizeof(ents[n].name), "%s", de->d_name);
+        ents[n].mtime = st.st_mtime;
+        n++;
+    }
+    closedir(d);
+    if (n > ART_CACHE_KEEP) {
+        qsort(ents, (size_t)n, sizeof(*ents), art_cache_entry_cmp);
+        for (int i = ART_CACHE_KEEP; i < n; i++) {
+            char path[640];
+            snprintf(path, sizeof(path), "%s/%s", dir, ents[i].name);
+            unlink(path);
+        }
+    }
+    free(ents);
+}
+
 static void
 art_download_finish(GObject *src, GAsyncResult *res, gpointer data)
 {
@@ -11721,6 +12168,7 @@ art_download_finish(GObject *src, GAsyncResult *res, gpointer data)
         if (!err) {
             art_reload();
             if (!g_sys.art) unlink(cache);
+            else art_cache_prune(cache);
         }
     }
     g_bytes_unref(body);
@@ -11961,14 +12409,14 @@ wx_day_name(const char *iso, char *out, size_t n)
         snprintf(out, n, "--");
 }
 
-static void
+static int
 wx_parse_forecast(const char *js)
 {
     const char *cur = json_key(js, "current");
     double temp = 0, code = 0;
-    if (!cur) return;
-    if (!json_num(json_key(cur, "temperature_2m"), &temp)) return;
-    if (!json_num(json_key(cur, "weather_code"), &code)) return;
+    if (!cur) return 0;
+    if (!json_num(json_key(cur, "temperature_2m"), &temp)) return 0;
+    if (!json_num(json_key(cur, "weather_code"), &code)) return 0;
 
     g_wx.temp = temp;
     g_wx.cond = wx_code_to_cond((int)code);
@@ -12000,25 +12448,38 @@ wx_parse_forecast(const char *js)
             g_wx.n_days++;
         }
     }
+    return 1;
 }
 
 static void
 wx_forecast_finish(GObject *src, GAsyncResult *res, gpointer data)
 {
-    if (GPOINTER_TO_UINT(data) != g_wx.generation)
-        return;  /* a settings reload superseded this request */
+    /* Always finish first: returning on the generation check alone
+     * leaked the GBytes/task of every superseded request. Only the
+     * payload is discarded for a stale generation (pending belongs to
+     * the superseding request by then, so it is not touched). */
     GError *err = NULL;
     GBytes *body = soup_session_send_and_read_finish(SOUP_SESSION(src), res, &err);
+    if (GPOINTER_TO_UINT(data) != g_wx.generation) {
+        if (body) g_bytes_unref(body);
+        if (err) g_error_free(err);
+        return;
+    }
     g_wx.pending = 0;
     if (body) {
+        int ok = 0;
         gsize len = 0;
         const char *js = g_bytes_get_data(body, &len);
         if (js) {
             char *copy = g_strndup(js, len);
-            wx_parse_forecast(copy);
+            ok = wx_parse_forecast(copy);
             g_free(copy);
         }
         g_bytes_unref(body);
+        /* An HTTP-error or malformed body parses to nothing: back off
+         * like the no-body path, or the 2 s tick refetches forever. */
+        if (!ok)
+            g_wx.retry_at = time(NULL) + WEATHER_RETRY_SEC;
     } else {
         /* Hold off before retrying so a missing network does not turn the
          * refresh timer into a request loop. */
@@ -12049,10 +12510,14 @@ wx_fetch_forecast(void)
 static void
 wx_geocode_finish(GObject *src, GAsyncResult *res, gpointer data)
 {
-    if (GPOINTER_TO_UINT(data) != g_wx.generation)
-        return;  /* a settings reload superseded this request */
+    /* Finish first, discard payload if stale: see wx_forecast_finish. */
     GError *err = NULL;
     GBytes *body = soup_session_send_and_read_finish(SOUP_SESSION(src), res, &err);
+    if (GPOINTER_TO_UINT(data) != g_wx.generation) {
+        if (body) g_bytes_unref(body);
+        if (err) g_error_free(err);
+        return;
+    }
     g_wx.pending = 0;
 
     int resolved = 0;
@@ -12195,6 +12660,11 @@ static void
 mpris_fetch_meta(GObject *src, GAsyncResult *res, gpointer data)
 {
     uint32_t gen = GPOINTER_TO_UINT(data);
+    /* Only the current fetch owns the pending flag: a stale reply (player
+     * changed mid-flight, flag already cleared there) must not clear the
+     * flag of a newer fetch. */
+    if (gen == g_sys.mpris_gen)
+        g_sys.mpris_fetch_pending = 0;
     GError *err = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
     if (err) { g_error_free(err); return; }
@@ -12321,11 +12791,15 @@ static void
 mpris_fetch(void)
 {
     if (!g_sni.dbus_conn || !g_sys.player_bus[0]) return;
+    /* One in flight at a time, with a finite timeout: against a stalled
+     * player the 4 s refresh would otherwise pile up calls forever. */
+    if (g_sys.mpris_fetch_pending) return;
+    g_sys.mpris_fetch_pending = 1;
     g_sys.mpris_gen++;
     g_dbus_connection_call(g_sni.dbus_conn, g_sys.player_bus,
         "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties",
         "GetAll", g_variant_new("(s)", "org.mpris.MediaPlayer2.Player"),
-        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+        G_VARIANT_TYPE("(a{sv})"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
         mpris_fetch_meta, GUINT_TO_POINTER(g_sys.mpris_gen));
 }
 
@@ -12335,6 +12809,7 @@ mpris_clear_player(void)
     /* Invalidate any in-flight metadata fetch so a late reply cannot repopulate
      * the fields we are about to clear. */
     g_sys.mpris_gen++;
+    g_sys.mpris_fetch_pending = 0;
     g_sys.track[0] = g_sys.artist[0] = g_sys.album[0] = g_sys.status[0] = 0;
     g_sys.track_id[0] = 0;
     g_sys.art_path[0] = 0;
@@ -12363,6 +12838,7 @@ static void
 mpris_list_names_cb(GObject *src, GAsyncResult *res, gpointer data)
 {
     (void)data;
+    g_sys.mpris_discover_pending = 0;
     GError *err = NULL;
     GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
     if (err) { g_error_free(err); return; }
@@ -12398,9 +12874,11 @@ static void
 mpris_discover(void)
 {
     if (!g_sni.dbus_conn) return;
+    if (g_sys.mpris_discover_pending) return;
+    g_sys.mpris_discover_pending = 1;
     g_dbus_connection_call(g_sni.dbus_conn, "org.freedesktop.DBus",
         "/org/freedesktop/DBus", "org.freedesktop.DBus", "ListNames", NULL,
-        G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, -1, NULL,
+        G_VARIANT_TYPE("(as)"), G_DBUS_CALL_FLAGS_NONE, 5000, NULL,
         mpris_list_names_cb, NULL);
 }
 
@@ -12452,7 +12930,13 @@ mpris_refresh(void)
 static void
 mpris_ctrl_finish(GObject *src, GAsyncResult *res, gpointer data)
 {
-    (void)src; (void)res; (void)data;
+    (void)data;
+    /* Actually finish the call: skipping g_dbus_connection_call_finish
+     * leaked the reply variant and error on every transport click. */
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(src), res, &err);
+    if (reply) g_variant_unref(reply);
+    if (err) g_error_free(err);
 }
 
 static void
@@ -12462,7 +12946,7 @@ mpris_control(const char *method)
     g_dbus_connection_call(g_sni.dbus_conn, g_sys.player_bus,
         "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player",
         method, g_variant_new_tuple(NULL, 0), NULL,
-        G_DBUS_CALL_FLAGS_NONE, -1, NULL, mpris_ctrl_finish, NULL);
+        G_DBUS_CALL_FLAGS_NONE, 5000, NULL, mpris_ctrl_finish, NULL);
     g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
 }
 
@@ -17607,8 +18091,11 @@ fs_strip_configure(void *data, struct zwlr_layer_surface_v1 *surface,
                       (size_t)stride * (size_t)phys_h) < 0)
         return;
     memset(g_bar.fs_strip_pool.data, 0, (size_t)stride * (size_t)phys_h);
-    struct wl_buffer *buffer = shm_pool_create_buffer(&g_bar.fs_strip_pool,
+    /* Keep the buffer in the pool so shm_pool_cleanup() destroys it;
+     * a local here leaked one wl_buffer per strip reconfigure. */
+    g_bar.fs_strip_pool.buffer = shm_pool_create_buffer(&g_bar.fs_strip_pool,
         phys_w, phys_h, stride, WL_SHM_FORMAT_ARGB8888);
+    struct wl_buffer *buffer = g_bar.fs_strip_pool.buffer;
     if (!buffer)
         return;
 
@@ -18278,7 +18765,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             if (row >= 0) {
                 int dev = volpop_row_to_dev(row);
                 if (dev >= 0) {
-                    pw_set_default(dev);
+                    pw_set_default(g_box.vol_snap.items[dev].id);
                     if (g_box.audio_present)
                         audio_snapshot(&g_box.vol_snap);
                 }
@@ -19157,7 +19644,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
         if (!g_tray[over_tray].proxy) return;
         g_dbus_proxy_call(g_tray[over_tray].proxy, "Scroll",
             g_variant_new("(is)", delta < 0 ? -1 : 1, "vertical"),
-            G_DBUS_CALL_FLAGS_NONE, -1, NULL, tray_call_finish, NULL);
+            G_DBUS_CALL_FLAGS_NONE, 5000, NULL, tray_call_finish, NULL);
         g_dbus_connection_flush_sync(g_sni.dbus_conn, NULL, NULL);
         return;
     }
@@ -19916,6 +20403,7 @@ toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h)
     zwlr_foreign_toplevel_handle_v1_destroy(h);
     int old_last = g_n_toplevels - 1;
     g_toplevels[idx] = g_toplevels[--g_n_toplevels];
+    g_pointer.hover_taskbar_idx = -1;  /* groups were rebuilt by the swap */
     toplevel_remap_popups(idx, old_last);
     toplevel_recalc_layout();
     fs_fullscreen_recompute();
@@ -19978,6 +20466,11 @@ toplevel_manager_finished(void *data, struct zwlr_foreign_toplevel_manager_v1 *m
 static void
 cleanup(void)
 {
+    /* Block every size/close helper that checks `configured` or a
+     * popup pointer: toplevels_clear() below closes popups, which must
+     * not re-destroy the proxies destroyed here. Every destroy below
+     * also NULLs its pointer for the same reason. */
+    g_bar.configured = 0;
     fs_teardown();
     shot_end();
     wlp_close();            /* join loader thread and release thumbnails */
@@ -19993,26 +20486,26 @@ cleanup(void)
     SURFACE_CLEAR(g_bar.fly_cairo);
     if (g_bar.fly_cr) { cairo_destroy(g_bar.fly_cr); g_bar.fly_cr = NULL; }
     shm_pool_cleanup(&g_bar.fly_pool);
-    if (g_bar.fly_popup) xdg_popup_destroy(g_bar.fly_popup);
-    if (g_bar.fly_xdg_surface) xdg_surface_destroy(g_bar.fly_xdg_surface);
-    if (g_bar.fly_surface) wl_surface_destroy(g_bar.fly_surface);
+    if (g_bar.fly_popup) { xdg_popup_destroy(g_bar.fly_popup); g_bar.fly_popup = NULL; }
+    if (g_bar.fly_xdg_surface) { xdg_surface_destroy(g_bar.fly_xdg_surface); g_bar.fly_xdg_surface = NULL; }
+    if (g_bar.fly_surface) { wl_surface_destroy(g_bar.fly_surface); g_bar.fly_surface = NULL; }
     if (g_bar.menu_frame_cb) { wl_callback_destroy(g_bar.menu_frame_cb); g_bar.menu_frame_cb = NULL; }
     SURFACE_CLEAR(g_bar.menu_cairo);
     if (g_bar.menu_cr) { cairo_destroy(g_bar.menu_cr); g_bar.menu_cr = NULL; }
     /* The cairo surfaces point into the pool's mmap — drop them first. */
     shm_pool_cleanup(&g_bar.menu_pool);
-    if (g_bar.menu_popup) xdg_popup_destroy(g_bar.menu_popup);
-    if (g_bar.menu_xdg_surface) xdg_surface_destroy(g_bar.menu_xdg_surface);
-    if (g_bar.menu_surface) wl_surface_destroy(g_bar.menu_surface);
+    if (g_bar.menu_popup) { xdg_popup_destroy(g_bar.menu_popup); g_bar.menu_popup = NULL; }
+    if (g_bar.menu_xdg_surface) { xdg_surface_destroy(g_bar.menu_xdg_surface); g_bar.menu_xdg_surface = NULL; }
+    if (g_bar.menu_surface) { wl_surface_destroy(g_bar.menu_surface); g_bar.menu_surface = NULL; }
     if (g_bar.osk_frame_cb) { wl_callback_destroy(g_bar.osk_frame_cb); g_bar.osk_frame_cb = NULL; }
     SURFACE_CLEAR(g_bar.osk_cairo);
     if (g_bar.osk_cr) { cairo_destroy(g_bar.osk_cr); g_bar.osk_cr = NULL; }
     shm_pool_cleanup(&g_bar.osk_pool);
-    if (g_bar.osk_popup) xdg_popup_destroy(g_bar.osk_popup);
-    if (g_bar.osk_xdg_surface) xdg_surface_destroy(g_bar.osk_xdg_surface);
-    if (g_bar.osk_surface) wl_surface_destroy(g_bar.osk_surface);
-    if (g_bar.layer_surface) zwlr_layer_surface_v1_destroy(g_bar.layer_surface);
-    if (g_bar.surface) wl_surface_destroy(g_bar.surface);
+    if (g_bar.osk_popup) { xdg_popup_destroy(g_bar.osk_popup); g_bar.osk_popup = NULL; }
+    if (g_bar.osk_xdg_surface) { xdg_surface_destroy(g_bar.osk_xdg_surface); g_bar.osk_xdg_surface = NULL; }
+    if (g_bar.osk_surface) { wl_surface_destroy(g_bar.osk_surface); g_bar.osk_surface = NULL; }
+    if (g_bar.layer_surface) { zwlr_layer_surface_v1_destroy(g_bar.layer_surface); g_bar.layer_surface = NULL; }
+    if (g_bar.surface) { wl_surface_destroy(g_bar.surface); g_bar.surface = NULL; }
     output_bg_surface_destroy_all();
     SURFACE_CLEAR(g_wlp.wall_image);
     if (g_wl.xdg_wm_base) xdg_wm_base_destroy(g_wl.xdg_wm_base);
@@ -20278,11 +20771,12 @@ static void handle_signal(int sig) { (void)sig; g_app.running = 0; }
 static void
 handle_crash(int sig)
 {
-    void *bt[32];
-    int n = backtrace(bt, 32);
+    /* Only async-signal-safe calls here: write(2), signal(), raise().
+     * backtrace()/backtrace_symbols_fd() can allocate and take loader
+     * locks, so on a fault taken under those locks they deadlock instead
+     * of dying; a core dump plus gdb gives the same diagnostics safely. */
     static const char msg[] = "jtlab: fatal signal\n";
     if (write(2, msg, sizeof(msg) - 1) < 0) { /* ignore */ }
-    backtrace_symbols_fd(bt, n, 2);
     signal(sig, SIG_DFL);
     raise(sig);
 }
