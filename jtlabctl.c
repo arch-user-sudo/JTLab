@@ -15,7 +15,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <errno.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -87,20 +86,8 @@ main(int argc, char *argv[])
         return 1;
     }
 
-    /* Loop until everything is sent: a single write() may be partial
-     * (long wallpaper path) or interrupted. */
-    size_t total = strlen(buf);
-    size_t sent = 0;
-    while (sent < total) {
-        ssize_t n = write(fd, buf + sent, total - sent);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            break;
-        }
-        if (n == 0) break;
-        sent += (size_t)n;
-    }
+    ssize_t n = write(fd, buf, strlen(buf));
     close(fd);
     free(buf);
-    return sent == total ? 0 : 1;
+    return n < 0 ? 1 : 0;
 }
