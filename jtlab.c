@@ -33,7 +33,6 @@
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <libsoup/soup.h>
 #include <wayland-client.h>
-#include <wayland-cursor.h>
 #include <xkbcommon/xkbcommon.h>
 #include <pipewire/pipewire.h>
 #include <pipewire/extensions/metadata.h>
@@ -58,9 +57,6 @@ static struct {
     struct wl_registry *registry;
     struct wl_compositor *compositor;
     struct wl_shm *shm;
-    struct wl_cursor_theme *cursor_theme;
-    struct wl_cursor *cursor_default;
-    struct wl_surface *cursor_surface;
     struct wl_seat *seat;
     struct wl_keyboard *keyboard;
     struct wl_data_device_manager *data_device_mgr;
@@ -91,30 +87,8 @@ static struct {
     uint32_t data_device_mgr_name;
 } g_wl = { 0 };
 
-static void
-cursor_init(void)
-{
-    g_wl.cursor_theme = wl_cursor_theme_load(NULL, 24, g_wl.shm);
-    if (!g_wl.cursor_theme) return;
-    g_wl.cursor_default = wl_cursor_theme_get_cursor(g_wl.cursor_theme, "default");
-    if (!g_wl.cursor_default)
-        g_wl.cursor_default = wl_cursor_theme_get_cursor(g_wl.cursor_theme, "left_ptr");
-    if (!g_wl.cursor_default) return;
-    g_wl.cursor_surface = wl_compositor_create_surface(g_wl.compositor);
-}
-
-static void
-cursor_set(struct wl_pointer *pointer, uint32_t serial)
-{
-    if (!g_wl.cursor_default || !g_wl.cursor_surface) return;
-    struct wl_cursor_image *img = g_wl.cursor_default->images[0];
-    wl_pointer_set_cursor(pointer, serial, g_wl.cursor_surface,
-                          (int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
-    wl_surface_attach(g_wl.cursor_surface,
-                      wl_cursor_image_get_buffer(img), 0, 0);
-    wl_surface_damage(g_wl.cursor_surface, 0, 0, (int32_t)img->width, (int32_t)img->height);
-    wl_surface_commit(g_wl.cursor_surface);
-}
+/* JTLab never requests a cursor of its own: no wl_pointer_set_cursor
+ * anywhere, so the compositor's cursor shows over its surfaces. */
 
 struct app_entry {
     char *name;
@@ -17436,7 +17410,6 @@ pointer_handle_enter(void *data, struct wl_pointer *pointer,
     g_pointer.x = wl_fixed_to_double(sx);
     g_pointer.y = wl_fixed_to_double(sy);
     g_pointer.enter_surface = surface;
-    cursor_set(pointer, serial);
     pointer_refresh_hover();
 }
 
@@ -19383,8 +19356,6 @@ cleanup(void)
     if (g_wl.ext_capture_mgr) ext_image_copy_capture_manager_v1_destroy(g_wl.ext_capture_mgr);
     if (g_wl.ext_toplevel_capture_mgr) ext_foreign_toplevel_image_capture_source_manager_v1_destroy(g_wl.ext_toplevel_capture_mgr);
     if (g_wl.ext_toplevel_list) ext_foreign_toplevel_list_v1_destroy(g_wl.ext_toplevel_list);
-    if (g_wl.cursor_surface) wl_surface_destroy(g_wl.cursor_surface);
-    if (g_wl.cursor_theme) wl_cursor_theme_destroy(g_wl.cursor_theme);
     toplevels_clear();
     if (g_wl.toplevel_mgr) zwlr_foreign_toplevel_manager_v1_destroy(g_wl.toplevel_mgr);
     if (g_pointer.pointer) wl_pointer_destroy(g_pointer.pointer);
@@ -19730,8 +19701,6 @@ wayland_init(void)
 
     if (!g_wl.ext_ws_mgr)
         workspaces_placeholder_init();
-
-    cursor_init();
 
     return 1;
 }

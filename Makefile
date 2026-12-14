@@ -21,7 +21,7 @@ WALLPAPER_DEST := $(WALLPAPER_DIR)/$(notdir $(WALLPAPER_SRC))
 WP_STATE_DIR   := $(HOME)/.cache/wallpaper-browser
 WP_STATE_FILE  := $(WP_STATE_DIR)/current.txt
 
-PKGS    = wayland-client wayland-cursor pangocairo glib-2.0 gio-2.0 cairo librsvg-2.0 libpipewire-0.3 gdk-pixbuf-2.0 libsoup-3.0 xkbcommon
+PKGS    = wayland-client pangocairo glib-2.0 gio-2.0 cairo librsvg-2.0 libpipewire-0.3 gdk-pixbuf-2.0 libsoup-3.0 xkbcommon
 
 CFLAGS  += $(shell pkg-config --cflags $(PKGS) 2>/dev/null | sed 's/-I/-isystem /g')
 DEBUG_CFLAGS += $(shell pkg-config --cflags $(PKGS) 2>/dev/null | sed 's/-I/-isystem /g')
