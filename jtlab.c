@@ -19549,7 +19549,6 @@ menu_open(struct bar *b)
     menu_hover_reset();
     osk_menu_layout_changed();
     sys_stats_refresh();
-    mpris_refresh();
     /* Launched over a fullscreen window (e.g. the keybind toggle, with no
      * bottom-edge hover first): bring the full bar up on OVERLAY with the
      * menu instead of leaving it hidden under the fullscreen app. */
