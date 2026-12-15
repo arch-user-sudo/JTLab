@@ -373,6 +373,7 @@ struct bar {
     _Atomic int fly_needs_render;
     struct wl_callback *fly_frame_cb;
     int fly_frame_pending;
+    gint64 fly_frame_since_us; /* when the pending callback was requested */
 
     int menu_open;
     int menu_height;
@@ -400,6 +401,7 @@ struct bar {
     _Atomic int menu_needs_render;
     struct wl_callback *menu_frame_cb;
     int menu_frame_pending;
+    gint64 menu_frame_since_us; /* when the pending callback was requested */
 
     struct wl_surface *osk_surface;
     struct xdg_surface *osk_xdg_surface;
@@ -17768,6 +17770,52 @@ bar_anim_frame(struct bar *b)
     wl_surface_commit(b->surface);
 }
 
+/* Popup surfaces (launcher menu, flyout strip) are paced by their own
+ * wl_surface.frame callbacks exactly like the bar is during an animation.
+ * The opening ease keeps those callbacks -- and with them the whole render
+ * loop -- flowing, but once it finishes nothing commits again until the
+ * next repaint is requested, and a callback left pending from the resting
+ * frame may never be delivered for a surface the compositor no longer
+ * repaints on its own. Any repaint requested after that (hover highlights,
+ * live preview captures) then sits behind frame_pending forever.
+ *
+ * Two guards, mirroring bar_anim_frame() above:
+ *
+ *  - surf_frame_pulse() keeps a mapped popup's frame clock ticking with a
+ *    one-pixel damage commit (no repaint, pixels unchanged) whenever its
+ *    last callback has been delivered, so the loop keeps iterating at
+ *    vsync and queued motion/capture events are dispatched promptly.
+ *  - surf_frame_recover() drops a callback that has been pending far
+ *    longer than one presentation (50ms > a 30 Hz frame) when a repaint
+ *    is actually waiting on it, so a stalled callback can never wedge
+ *    the surface. The next commit requests a fresh callback. */
+static void
+surf_frame_pulse(struct wl_surface *surface, struct wl_callback **frame_cb,
+                 int *frame_pending, gint64 *since_us,
+                 const struct wl_callback_listener *listener, void *data)
+{
+    if (!surface || *frame_pending) return;
+    wl_surface_damage_buffer(surface, 0, 0, 1, 1);
+    if (*frame_cb) wl_callback_destroy(*frame_cb);
+    *frame_cb = wl_surface_frame(surface);
+    if (!*frame_cb) return;
+    wl_callback_add_listener(*frame_cb, listener, data);
+    *frame_pending = 1;
+    *since_us = g_get_monotonic_time();
+    wl_surface_commit(surface);
+}
+
+static void
+surf_frame_recover(struct wl_callback **frame_cb, int *frame_pending,
+                   gint64 *since_us)
+{
+    if (!*frame_pending || !*since_us) return;
+    if (g_get_monotonic_time() - *since_us < 50000) return;
+    if (*frame_cb) { wl_callback_destroy(*frame_cb); *frame_cb = NULL; }
+    *frame_pending = 0;
+    *since_us = 0;
+}
+
 
 static void
 menu_frame_done(void *data, struct wl_callback *cb, uint32_t time)
@@ -17778,6 +17826,7 @@ menu_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->menu_frame_cb = NULL;
     wl_callback_destroy(cb);
     b->menu_frame_pending = 0;
+    b->menu_frame_since_us = 0;
     /* Same as fly_frame_done: let this surface's own clock tick the menu
      * scroll animations instead of depending on the bar's 1px-damage
      * fallback commits. */
@@ -17831,6 +17880,8 @@ menu_commit(struct bar *b)
         g_menu_full_damage = 0;
 
     surf_commit(&c);
+    if (b->menu_frame_pending)
+        b->menu_frame_since_us = g_get_monotonic_time();
 }
 
 static void
@@ -17961,6 +18012,7 @@ menu_surface_free(struct bar *b)
     transition_cancel(&g_menu_trans);
     if (b->menu_frame_cb) { wl_callback_destroy(b->menu_frame_cb); b->menu_frame_cb = NULL; }
     b->menu_frame_pending = 0;
+    b->menu_frame_since_us = 0;
     SURFACE_CLEAR(b->menu_cairo);
     if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
     /* Keep the shm mapping resident for the next open (same-size
@@ -18131,6 +18183,7 @@ fly_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->fly_frame_cb = NULL;
     wl_callback_destroy(cb);
     b->fly_frame_pending = 0;
+    b->fly_frame_since_us = 0;
     /* Tick animations from this surface's own presentation clock. The
      * flyout scrolls/transitions live here, so they must not wait on the
      * bar's frame callback (kept alive only by bar_anim_frame's 1px-damage
@@ -18297,6 +18350,8 @@ fly_commit(struct bar *b)
         g_fly_full_damage = 0;
 
     surf_commit(&c);
+    if (b->fly_frame_pending)
+        b->fly_frame_since_us = g_get_monotonic_time();
 }
 
 static void
@@ -18331,6 +18386,7 @@ flyout_surface_free(struct bar *b)
     transition_cancel(&g_fly_trans);
     if (b->fly_frame_cb) { wl_callback_destroy(b->fly_frame_cb); b->fly_frame_cb = NULL; }
     b->fly_frame_pending = 0;
+    b->fly_frame_since_us = 0;
     SURFACE_CLEAR(b->fly_cairo);
     if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
     /* Keep the shm mapping resident for the next open (same-size
@@ -23068,6 +23124,11 @@ main_loop(void)
             g_bar.needs_render = 0;
             g_bar.anim_clock = 0;
         }
+        /* A frame callback still pending from the resting frame must not
+         * gate repaints forever once the opening animation has finished. */
+        if (g_bar.fly_needs_render)
+            surf_frame_recover(&g_bar.fly_frame_cb, &g_bar.fly_frame_pending,
+                               &g_bar.fly_frame_since_us);
         if (g_bar.fly_needs_render && g_bar.fly_surf_configured &&
             !g_bar.fly_frame_pending) {
             /* Clear before rendering so a repaint requested *during* the
@@ -23076,6 +23137,9 @@ main_loop(void)
             g_bar.fly_needs_render = 0;
             flyout_surface_render(&g_bar);
         }
+        if (g_bar.menu_needs_render)
+            surf_frame_recover(&g_bar.menu_frame_cb, &g_bar.menu_frame_pending,
+                               &g_bar.menu_frame_since_us);
         if (g_bar.menu_needs_render && g_bar.menu_surf_configured &&
             !g_bar.menu_frame_pending) {
             menu_surface_render(&g_bar);
@@ -23086,6 +23150,24 @@ main_loop(void)
             osk_surface_render(&g_bar);
             g_bar.osk_needs_render = 0;
         }
+        /* Keep a mapped popup's frame clock alive after its opening
+         * animation ends, the same way bar_anim_frame() below does for
+         * running animations: a one-pixel damage commit (no repaint)
+         * whenever the last callback has been delivered. Without this
+         * the loop parks with the surface's callback left pending and
+         * hover/live-preview repaints never draw. */
+        if (g_bar.fly_popup && g_bar.fly_surf_configured &&
+            g_bar.fly_pool.buffer && !g_bar.fly_frame_pending)
+            surf_frame_pulse(g_bar.fly_surface, &g_bar.fly_frame_cb,
+                             &g_bar.fly_frame_pending,
+                             &g_bar.fly_frame_since_us,
+                             &fly_frame_listener, &g_bar);
+        if (g_bar.menu_popup && g_bar.menu_surf_configured &&
+            g_bar.menu_pool.buffer && !g_bar.menu_frame_pending)
+            surf_frame_pulse(g_bar.menu_surface, &g_bar.menu_frame_cb,
+                             &g_bar.menu_frame_pending,
+                             &g_bar.menu_frame_since_us,
+                             &menu_frame_listener, &g_bar);
         /* Fallback frame clock: animations are ticked by every surface's
          * own frame callback, so while a flyout/menu/keyboard surface has
          * a callback in flight it drives the clock itself and the bar
