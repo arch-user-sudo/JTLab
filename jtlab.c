@@ -18286,8 +18286,16 @@ fly_commit(struct bar *b)
         double surf_b = (double)b->fly_surf_height;
         double pb;
         if (g_gpopup.open) {
+            /* g_gpopup.y is a 0 sentinel: the panel bottom-anchors at draw
+             * time (py = y + bar_y_offset() - h), so at rest its rect starts
+             * at surf_b - h, not at y. Using y here damaged the top of a
+             * taller warm-sized surface and resting repaints (hover, live
+             * preview recaptures) never uploaded -- only the full-damage
+             * frames taken while an animation ran showed updates. */
+            double gy = g_fly_trans.active ? g_gpopup.y
+                                           : g_gpopup.y + surf_b - (double)g_gpopup.h;
             pb = g_fly_trans.active ? surf_b - g_gpopup.y : g_gpopup.h;
-            fly_damage_union(&x0, &y0, &x1, &y1, g_gpopup.x, g_gpopup.y,
+            fly_damage_union(&x0, &y0, &x1, &y1, g_gpopup.x, gy,
                              g_gpopup.w, pb);
         }
         if (g_cpop.open) {
