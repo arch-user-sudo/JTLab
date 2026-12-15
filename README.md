@@ -50,13 +50,14 @@ A lightweight, highly configurable Wayland status bar for wlroots-based composit
 - **Network status** display
 - **Clock with calendar popup** - interactive calendar showing current month with day navigation
 - **Notification center** with scrollable notification list, clear all, and per-notification actions
+- **Radio toggles** in the notification panel's quick-actions card: Wi-Fi and Bluetooth buttons (accent-lit while the radio is on, driven by the same NetworkManager/BlueZ D-Bus properties `jtnetworks` uses, and kept current as the radios change elsewhere). Left-click toggles the radio; right-click opens `jtnetworks` on that radio's tab. The airplane button beside them is a placeholder with no backend wired up yet
 - **Weather** - current conditions and 5-day forecast using Open-Meteo API (no API key required). Location auto-resolves via geocoding with cached results.
 - **System stats** in the menu/system panel: CPU usage, RAM usage, GPU usage
 - **Mini music player** showing album art, track info, and playback controls (via PipeWire metadata)
 
 ### Desktop Customization
 - **Wallpaper management** - rendered natively as a background layer surface per output. Browse and select wallpapers from a configurable directory in the workspace popup.
-- **Wallpaper-derived accent** - toggles, the volume and night-light sliders, the CPU/RAM/GPU meters, the workspace indicator, and the active audio/microphone device markers take their color from the current wallpaper. `jtspeedtest` and `jtnetworks` are launched with the same accent, and running companion windows update it live when the wallpaper changes. `jtwpi` also follows the accent live for icon selection.
+- **Wallpaper-derived accent** - toggles, the volume and night-light sliders, the Wi-Fi/Bluetooth radio buttons, the CPU/RAM/GPU meters, the workspace indicator, and the active audio/microphone device markers take their color from the current wallpaper. `jtspeedtest` and `jtnetworks` are launched with the same accent, and running companion windows update it live when the wallpaper changes. `jtwpi` also follows the accent live for icon selection.
 - **Night light** (blue light filter) with adjustable color temperature (6500K down to 2500K), applied natively to every output via the `wlr-gamma-control` protocol
 - **Customizable icons** with icon theme support (Adwaita by default)
 
@@ -183,9 +184,9 @@ jtlab's resident memory is dominated by the wallpaper, and a large footprint her
 
 - **Per-output wallpaper buffers.** Each output's background layer surface owns an shm buffer sized to that output in device pixels, 4 bytes per pixel (ARGB32), living in `/dev/shm`. That is roughly 8 MB at 1080p and 33 MB at 4K (or at 2x scale on a 1080p output), per monitor. These buffers hold the painted wallpaper and are the main steady-state cost.
 - **Transient decode.** When setting a wallpaper, jtlab decodes the source image, cover-fits it into each output buffer, derives the accent, and frees the decoded image. A rare output reconfigure reloads it from disk. The compressed size of the source file is irrelevant during decode; only source resolution matters for that temporary peak.
-- **Browser thumbnails.** While the wallpaper browser is open, one small 130x80 thumbnail is kept per entry; these are freed when it closes.
+- **Browser thumbnails.** One small 130x80 thumbnail per wallpaper entry, preloaded in the background at startup and kept resident for the session, so opening the picker never scans or decodes on the spot (a rescan on open only decodes files that are new or changed since). At the 512-entry cap that is roughly 21 MB; thumbnails for removed files are freed on the rescan that notices them.
 
-Album-art images and browser thumbnails are released when replaced or closed. Steady-state wallpaper memory scales with output device resolution and monitor count, not with the source file size.
+Album-art images are released when replaced; browser thumbnails stay resident until their file is removed/changed or the bar exits. Steady-state wallpaper memory scales with output device resolution and monitor count, not with the source file size.
 
 ## Known Issues
 

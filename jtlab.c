@@ -100,6 +100,14 @@ struct app_entry {
     char *wm_class;
     cairo_surface_t *icon;
     int terminal;
+    /* Cached shaped menu-row label, built once and reused on every
+     * menu frame/open; rebuilt only when the font generation, the
+     * row text width or the ellipsize mode changes (the keys below).
+     * Freed with the entry in app_drop/apps_free. */
+    PangoLayout *name_layout;
+    unsigned layout_gen;
+    int layout_width;
+    int layout_ellipsize;
 };
 
 static struct {
@@ -220,6 +228,17 @@ shm_pool_cleanup(struct shm_pool *p)
     if (p->fd >= 0) { close(p->fd); p->fd = -1; }
 }
 
+/* Drop just the wl_buffer (the part bound to the surface being torn
+ * down), keeping fd, mapping and wl_shm_pool resident for reuse by
+ * the next surface. Popup surfaces use this on close so reopening
+ * does not repay shm_open/mmap/fault-in on the warm path;
+ * shm_pool_cleanup at teardown releases the retained mapping. */
+static void
+shm_pool_release_buffer(struct shm_pool *p)
+{
+    if (p->buffer) { wl_buffer_destroy(p->buffer); p->buffer = NULL; }
+}
+
 static int
 shm_pool_init(struct shm_pool *p, size_t size)
 {
@@ -256,6 +275,21 @@ shm_pool_init(struct shm_pool *p, size_t size)
     p->wl_pool = wl_shm_create_pool(g_wl.shm, p->fd, (int32_t)size);
     if (!p->wl_pool) { shm_pool_cleanup(p); return -1; }
     return 0;
+}
+
+/* Reuse a retained pool when it is already mapped at exactly size;
+ * otherwise (re)initialize it. Mirror of shm_pool_release_buffer on
+ * the allocation side: same-size reopenings keep the resident
+ * mapping and only re-wrap it in cairo. */
+static int
+shm_pool_ensure(struct shm_pool *p, size_t size)
+{
+    if (p->data && p->data != MAP_FAILED && p->wl_pool &&
+        p->size == size) {
+        shm_pool_release_buffer(p);
+        return 0;
+    }
+    return shm_pool_init(p, size);
 }
 
 static struct wl_buffer *
@@ -554,6 +588,8 @@ struct group_popup {
     double anim_target_x, anim_target_w, anim_target_h, anim_target_scroll;
     double anim_start_x, anim_start_w, anim_start_h, anim_start_scroll;
     gint64 anim_start_us;
+    gint64 anim_last_us;      /* previous advance, virtual clock */
+    double anim_elapsed_s;   /* clamped accumulated elapsed seconds */
     int animating;
     AnimSrc *anim_src;
     int scroll_drag;
@@ -2398,6 +2434,12 @@ app_add(const char *name, const char *exec, const char *icon, const char *deskto
     a->wm_class = s_wm;
     a->icon = NULL;
     a->terminal = terminal;
+    /* realloc slots are uninitialized; the layout cache (and its
+     * keys) must start empty for the ensure path to trust them. */
+    a->name_layout = NULL;
+    a->layout_gen = 0;
+    a->layout_width = 0;
+    a->layout_ellipsize = 0;
     g_app.n_apps++;
 }
 
@@ -2434,6 +2476,9 @@ app_update(const char *name, const char *exec, const char *icon,
         free(a->exec);
         free(a->icon_name);
         free(a->wm_class);
+        /* The name may have changed: the cached layout still holds
+         * the old one, so drop it (rebuilt lazily on next draw). */
+        g_clear_object(&a->name_layout);
         a->name = s_name;
         a->exec = s_exec;
         a->icon_name = s_icon;
@@ -2994,6 +3039,7 @@ app_drop(int k)
     free(g_app.apps[k].desktop_id);
     free(g_app.apps[k].wm_class);
     if (g_app.apps[k].icon) cairo_surface_destroy(g_app.apps[k].icon);
+    g_clear_object(&g_app.apps[k].name_layout);
     memmove(&g_app.apps[k], &g_app.apps[k + 1], (size_t)(g_app.n_apps - k - 1) * sizeof(*g_app.apps));
     g_app.n_apps--;
 
@@ -3271,6 +3317,7 @@ apps_free(void)
         free(g_app.apps[i].desktop_id);
         free(g_app.apps[i].wm_class);
         if (g_app.apps[i].icon) cairo_surface_destroy(g_app.apps[i].icon);
+        g_clear_object(&g_app.apps[i].name_layout);
     }
     free(g_app.apps);
     free(g_app.menu_idx);
@@ -3342,8 +3389,62 @@ struct anim_src {
 
 static AnimSrc *g_anim_srcs;
 static int g_anim_iterating;
+static gint64 g_anim_last_tick_us;
+static guint g_anim_watchdog_id;
 
 static void anim_tick_all(void);
+
+static void
+anim_watchdog_stop(void)
+{
+    if (!g_anim_watchdog_id) return;
+    if (g_sni.glib_ctx) {
+        GSource *s = g_main_context_find_source_by_id(g_sni.glib_ctx,
+                                                      g_anim_watchdog_id);
+        if (s) g_source_destroy(s);
+    }
+    g_anim_watchdog_id = 0;
+}
+
+static void
+anim_watchdog_stop_if_idle(void)
+{
+    if (!g_anim_srcs)
+        anim_watchdog_stop();
+}
+
+/* Watchdog for frame-clock stalls. Animations are normally ticked
+ * from surface frame callbacks, which the compositor only delivers
+ * while it presents those surfaces. If pacing stalls -- a callback
+ * pending on an occluded surface, a tail-suppressed render with no
+ * other clock in flight, the bar not presented under fullscreen --
+ * the main loop would park in poll with animations frozen mid-flight
+ * and nothing left to wake it. This 50ms source exists only while
+ * animations are alive and nudges a tick only when pacing has
+ * actually stalled (no frame callback pending anywhere and no tick
+ * for 40ms); healthy vsync pacing (<=33ms even at 30 Hz) never
+ * triggers it, so it adds no mid-frame work in the normal case. */
+static gboolean
+anim_watchdog_tick(gpointer data)
+{
+    (void)data;
+    gint64 now = g_get_monotonic_time();
+    if (!g_bar.frame_pending && !g_bar.fly_frame_pending &&
+        !g_bar.menu_frame_pending && !g_bar.osk_frame_pending &&
+        (!g_anim_last_tick_us || now - g_anim_last_tick_us > 40000))
+        anim_tick_all();
+    return G_SOURCE_CONTINUE;
+}
+
+static void
+anim_watchdog_start(void)
+{
+    if (g_anim_watchdog_id || !g_sni.glib_ctx) return;
+    GSource *src = g_timeout_source_new(50);
+    g_source_set_callback(src, anim_watchdog_tick, NULL, NULL);
+    g_anim_watchdog_id = g_source_attach(src, g_sni.glib_ctx);
+    g_source_unref(src);
+}
 
 static AnimSrc *
 anim_src_new(anim_tick_fn fn, gpointer data)
@@ -3351,8 +3452,11 @@ anim_src_new(anim_tick_fn fn, gpointer data)
     AnimSrc *s = g_malloc0(sizeof *s);
     s->fn = fn;
     s->data = data;
+    int was_empty = g_anim_srcs == NULL;
     s->next = g_anim_srcs;
     g_anim_srcs = s;
+    if (was_empty)
+        anim_watchdog_start();
     render_request();
     return s;
 }
@@ -3372,12 +3476,23 @@ anim_src_destroy(AnimSrc *s)
     while (*pp && *pp != s) pp = &(*pp)->next;
     if (*pp) *pp = s->next;
     g_free(s);
+    anim_watchdog_stop_if_idle();
 }
 
 static void
 anim_tick_all(void)
 {
     if (!g_anim_srcs) return;
+    /* Every surface's frame callback ticks all animations, so one
+     * presented frame can arrive here several times within the same
+     * vsync (bar + flyout + menu). All ticks are time-based, so a
+     * repeat sweep <1ms later advances nothing visible -- skip it
+     * instead of re-running every tick (and re-flagging renders)
+     * for nothing. Real frames are >=2.7ms apart even at 360 Hz. */
+    gint64 now_us = g_get_monotonic_time();
+    if (g_anim_last_tick_us && now_us - g_anim_last_tick_us < 1000)
+        return;
+    g_anim_last_tick_us = now_us;
     g_anim_iterating++;
     for (AnimSrc *s = g_anim_srcs; s; s = s->next) {
         if (s->pending_free || !s->fn) continue;
@@ -3401,6 +3516,7 @@ anim_tick_all(void)
      * is usually static during a flyout/menu animation, so main_loop() can
      * commit a single-pixel damage instead of repainting the whole bar. */
     if (g_anim_srcs) g_bar.anim_clock = 1;
+    anim_watchdog_stop_if_idle();
 }
 
 /* Generic exponential-approach scroll animation, shared by the menu, wallpaper
@@ -3416,6 +3532,7 @@ struct scroll_anim {
     int (*wants_render)(void); /* if set, render only while it returns 1 */
     _Atomic int *needs_render; /* surface to dirty instead of all of them */
     gint64 last_us;         /* previous tick, for refresh-rate independence */
+    double last_shown;      /* rounded value last rendered (tail suppression) */
 };
 
 static void
@@ -3453,6 +3570,15 @@ scroll_anim_tick(void *data)
     double p = 1.0 - exp(-SCROLL_RATE * dt);
     if (p > 1.0) p = 1.0;
     *a->current += diff * p;
+    /* Every consumer draws the rounded value, so a tick that does not
+     * move it by a whole pixel would repaint the identical frame --
+     * in the exponential tail that is most of the remaining ticks.
+     * Skip the render (the value still converges and the terminating
+     * tick above always renders the exact resting frame). */
+    double shown = floor(*a->current + 0.5);
+    if (fabs(shown - a->last_shown) < 0.5)
+        return G_SOURCE_CONTINUE;
+    a->last_shown = shown;
     if (a->on_frame) a->on_frame();
     scroll_anim_render(a);
     return G_SOURCE_CONTINUE;
@@ -3463,6 +3589,7 @@ scroll_anim_start(struct scroll_anim *a)
 {
     if (*a->src) return;
     a->last_us = g_get_monotonic_time();
+    a->last_shown = floor(*a->current + 0.5);
     *a->src = anim_src_new(scroll_anim_tick, a);
 }
 
@@ -3532,9 +3659,15 @@ struct transition {
     int horizontal;         /* ease along x instead of y */
     double y, y_target;     /* offset, logical px (x when horizontal) */
     double start_y;         /* value when the current run began */
+    double last_flag_y;     /* snapped offset last flagged for render */
+    gint64 adv_last_us;     /* clock of the previous advance */
+    double adv_elapsed;     /* clamped virtual elapsed seconds */
     gint64 start_us;        /* monotonic start of the current run */
     cairo_surface_t *snapshot;  /* device-pixel frame being animated out */
     int snap_scale;
+    cairo_surface_t *live_pending; /* not yet copied: source of the snapshot */
+    int live_w, live_h;         /* device-pixel size of live_pending */
+    int snapshot_pending;       /* copy live_pending before next clear */
     _Atomic int *flag;      /* the surface's needs_render flag to poke */
     void (*done)(void);     /* teardown once a close has finished */
 };
@@ -3555,6 +3688,15 @@ static int g_fly_full_damage = 1;
  * is already 0. */
 static int g_fly_panel_h;
 
+/* Session-max flyout height: flyout surfaces are created at this
+ * height (clamped to the output) once it has been seen, so a
+ * popup-to-popup switch never recreates the surface for height
+ * alone -- a recreate waits on a configure round-trip and the
+ * incoming animation loses its first frame(s) to that gap. Panels
+ * bottom-anchor inside a taller surface and fly_commit limits
+ * damage to panel rects, so the taller buffer costs memory only. */
+static int g_fly_warm_h;
+
 /* Same idea for the menu surface: after (re)allocation the next commit must
  * be a full damage; after that, commits only damage the panel's x-range
  * (the surface is full output width, the panel is not). */
@@ -3568,6 +3710,9 @@ static int g_menu_full_damage = 1;
 static void
 transition_free_snapshot(struct transition *t)
 {
+    t->snapshot_pending = 0;
+    t->live_pending = NULL;
+    t->live_w = t->live_h = 0;
     if (t->snapshot) {
         cairo_surface_destroy(t->snapshot);
         t->snapshot = NULL;
@@ -3585,10 +3730,28 @@ static void
 transition_advance(struct transition *t)
 {
     if (!t->active) return;
-    double elapsed =
-        (double)(g_get_monotonic_time() - t->start_us) / 1000000.0;
-    double p = 1.0 - exp(-TRANS_RATE * elapsed);
+    /* Virtual clock, clamped per advance like the scroll ticks:
+     * under load (frames far apart) a pure wall-clock ease jumps
+     * straight to the end and skips every intermediate frame.
+     * Accumulating at most 50ms per advance stretches the animation
+     * instead, so intermediate frames still get shown; at normal
+     * frame rates the clamp never engages and timing is identical.
+     * Repeated advances within one frame accumulate ~0. */
+    gint64 now = g_get_monotonic_time();
+    double dt = t->adv_last_us
+        ? (double)(now - t->adv_last_us) / 1000000.0 : 0.0;
+    t->adv_last_us = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.05) dt = 0.05;
+    t->adv_elapsed += dt;
+    double p = 1.0 - exp(-TRANS_RATE * t->adv_elapsed);
     t->y = t->start_y + (t->y_target - t->start_y) * p;
+    /* Snap to whole logical pixels: every run travels in +y only
+     * (start/target are >= 0), and an integer translate is a direct
+     * blit instead of a sub-pixel resample -- cheaper on low-end
+     * GPUs/CPUs and free of fractional-offset blur. The terminating
+     * tick still assigns the exact target for the resting frame. */
+    t->y = floor(t->y + 0.5);
 }
 
 static gboolean
@@ -3611,7 +3774,15 @@ transition_tick(void *data)
         }
         return G_SOURCE_REMOVE;
     }
-    if (t->flag) *t->flag = 1;
+    /* Only flag a redraw when the snapped offset actually moved:
+     * in the exponential tail most ticks move it by <1px and would
+     * otherwise repaint the identical frame at refresh rate. (Both
+     * values are whole pixels, so <0.5/>=0.5 splits moved/unmoved
+     * exactly without a float-equality comparison.) */
+    if (fabs(t->y - t->last_flag_y) >= 0.5) {
+        t->last_flag_y = t->y;
+        if (t->flag) *t->flag = 1;
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -3655,7 +3826,10 @@ transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
     t->y = dist;
     t->y_target = 0.0;
     t->start_y = t->y;
+    t->last_flag_y = t->y;
     t->start_us = g_get_monotonic_time();
+    t->adv_last_us = t->start_us;
+    t->adv_elapsed = 0.0;
     if (t->flag) *t->flag = 1;
     transition_start(t);
 }
@@ -3679,7 +3853,10 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
     t->y = 0.0;
     t->y_target = dist;
     t->start_y = t->y;
+    t->last_flag_y = t->y;
     t->start_us = g_get_monotonic_time();
+    t->adv_last_us = t->start_us;
+    t->adv_elapsed = 0.0;
     if (t->flag) *t->flag = 1;
     transition_start(t);
 }
@@ -3694,20 +3871,17 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
 {
     if (!live || phys_w <= 0 || phys_h <= 0) return 0;
 
-    cairo_surface_t *snap =
-        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, phys_w, phys_h);
-    if (cairo_surface_status(snap) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(snap);
-        return 0;
-    }
-    cairo_t *sc = cairo_create(snap);
-    cairo_set_source_surface(sc, live, 0, 0);
-    cairo_set_operator(sc, CAIRO_OPERATOR_SOURCE);
-    cairo_paint(sc);
-    cairo_destroy(sc);
-
     transition_stop(t);
-    t->snapshot = snap;
+    /* Defer the snapshot copy to the first closing frame (made in
+     * transition_capture_pending, before the render clears the live
+     * surface). The common warm path -- a popup switch that cancels
+     * this close in the same turn -- then never pays the full-surface
+     * copy (or the heap trim that follows freeing it) at all. */
+    t->snapshot = NULL;
+    t->live_pending = live;
+    t->live_w = phys_w;
+    t->live_h = phys_h;
+    t->snapshot_pending = 1;
     t->snap_scale = scale ? scale : 1;
     t->flag = flag;
     t->done = done;
@@ -3718,10 +3892,45 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->y = 0.0;
     t->y_target = dist;
     t->start_y = t->y;
+    t->last_flag_y = t->y;
     t->start_us = g_get_monotonic_time();
+    t->adv_last_us = t->start_us;
+    t->adv_elapsed = 0.0;
     if (t->flag) *t->flag = 1;
     transition_start(t);
     return 1;
+}
+
+/* Copy the deferred close snapshot out of the live surface. Called at
+ * the top of each surface render, before the live buffer is cleared
+ * for the snapshot frame. A no-op unless a close is pending capture;
+ * on failure the snapshot stays NULL and the draw falls back to live
+ * content (blank, since the owner already cleared its state). */
+static void
+transition_capture_pending(struct transition *t)
+{
+    if (!t->snapshot_pending) return;
+    t->snapshot_pending = 0;
+    cairo_surface_t *live = t->live_pending;
+    int w = t->live_w, h = t->live_h;
+    t->live_pending = NULL;
+    t->live_w = t->live_h = 0;
+    if (!live || w <= 0 || h <= 0) return;
+    cairo_surface_t *snap =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(snap) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(snap);
+        return;
+    }
+    cairo_t *sc = cairo_create(snap);
+    cairo_set_source_surface(sc, live, 0, 0);
+    cairo_set_operator(sc, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(sc);
+    cairo_destroy(sc);
+    if (cairo_surface_status(snap) == CAIRO_STATUS_SUCCESS)
+        t->snapshot = snap;
+    else
+        cairo_surface_destroy(snap);
 }
 
 /* Wrap drawing of live content: translates it under a save. Returns a
@@ -6395,6 +6604,8 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
         if (need && !g_gpopup.anim_src) {
             g_gpopup.animating = 1;
             g_gpopup.anim_start_us = g_get_monotonic_time();
+            g_gpopup.anim_last_us = g_gpopup.anim_start_us;
+            g_gpopup.anim_elapsed_s = 0.0;
             g_gpopup.anim_src = anim_src_new(gpopup_anim_tick, NULL);
         }
         if (need) g_bar.fly_needs_render = 1;
@@ -6450,16 +6661,27 @@ static void
 gpopup_anim_advance(void)
 {
     if (!g_gpopup.animating) return;
-    double elapsed = (double)(g_get_monotonic_time() - g_gpopup.anim_start_us) / 1000000.0;
-    double p = 1.0 - exp(-TRANS_RATE * elapsed);
-    g_gpopup.anim_x = g_gpopup.anim_start_x + (g_gpopup.anim_target_x - g_gpopup.anim_start_x) * p;
-    g_gpopup.anim_w = g_gpopup.anim_start_w + (g_gpopup.anim_target_w - g_gpopup.anim_start_w) * p;
-    g_gpopup.anim_h = g_gpopup.anim_start_h + (g_gpopup.anim_target_h - g_gpopup.anim_start_h) * p;
-    g_gpopup.anim_scroll = g_gpopup.anim_start_scroll + (g_gpopup.anim_target_scroll - g_gpopup.anim_start_scroll) * p;
+    /* Clamped virtual clock, same as the slide transitions: a stall
+     * stretches the animation instead of jumping to its end. */
+    gint64 now = g_get_monotonic_time();
+    double dt = g_gpopup.anim_last_us
+        ? (double)(now - g_gpopup.anim_last_us) / 1000000.0 : 0.0;
+    g_gpopup.anim_last_us = now;
+    if (dt < 0.0) dt = 0.0;
+    if (dt > 0.05) dt = 0.05;
+    g_gpopup.anim_elapsed_s += dt;
+    double p = 1.0 - exp(-TRANS_RATE * g_gpopup.anim_elapsed_s);
+    /* Snap to whole pixels like the slide transitions: panel/card
+     * geometry lands on integer rects instead of resampling every
+     * frame, and the <0.5px termination below still snaps exact. */
+    g_gpopup.anim_x = floor(g_gpopup.anim_start_x + (g_gpopup.anim_target_x - g_gpopup.anim_start_x) * p + 0.5);
+    g_gpopup.anim_w = floor(g_gpopup.anim_start_w + (g_gpopup.anim_target_w - g_gpopup.anim_start_w) * p + 0.5);
+    g_gpopup.anim_h = floor(g_gpopup.anim_start_h + (g_gpopup.anim_target_h - g_gpopup.anim_start_h) * p + 0.5);
+    g_gpopup.anim_scroll = floor(g_gpopup.anim_start_scroll + (g_gpopup.anim_target_scroll - g_gpopup.anim_start_scroll) * p + 0.5);
     if (g_gpopup.mode == GPOPUP_PREVIEW) {
         for (int i = 0; i < g_gpopup.n_windows; i++) {
             struct gpopup_preview *pv = g_gpopup.previews[i];
-            if (pv) pv->anim_dx = pv->anim_dx_start * (1.0 - p);
+            if (pv) pv->anim_dx = floor(pv->anim_dx_start * (1.0 - p) + 0.5);
         }
     }
 }
@@ -6485,10 +6707,13 @@ gpopup_anim_tick(gpointer data)
     }
     gpopup_anim_advance();
     g_bar.fly_needs_render = 1;
-    int done = fabs(g_gpopup.anim_target_x - g_gpopup.anim_x) < 0.5 &&
-               fabs(g_gpopup.anim_target_w - g_gpopup.anim_w) < 0.5 &&
-               fabs(g_gpopup.anim_target_h - g_gpopup.anim_h) < 0.5 &&
-               fabs(g_gpopup.anim_target_scroll - g_gpopup.anim_scroll) < 0.5;
+    /* <= 0.5 (not <): anim values are snapped to whole pixels, so a
+     * fractional target ending in .5 sits exactly 0.5 from its snapped
+     * value forever and would never finish at a strict <. */
+    int done = fabs(g_gpopup.anim_target_x - g_gpopup.anim_x) <= 0.5 &&
+               fabs(g_gpopup.anim_target_w - g_gpopup.anim_w) <= 0.5 &&
+               fabs(g_gpopup.anim_target_h - g_gpopup.anim_h) <= 0.5 &&
+               fabs(g_gpopup.anim_target_scroll - g_gpopup.anim_scroll) <= 0.5;
     if (done && g_gpopup.mode == GPOPUP_PREVIEW) {
         for (int i = 0; i < g_gpopup.n_windows; i++) {
             struct gpopup_preview *pv = g_gpopup.previews[i];
@@ -6548,6 +6773,8 @@ gpopup_anim_start(double tx, double tw, double th, double ts)
     g_gpopup.anim_target_h = th;
     g_gpopup.anim_target_scroll = ts;
     g_gpopup.anim_start_us = g_get_monotonic_time();
+    g_gpopup.anim_last_us = g_gpopup.anim_start_us;
+    g_gpopup.anim_elapsed_s = 0.0;
     g_gpopup.animating = 1;
     int bounds_done = fabs(tx - g_gpopup.anim_x) < 0.5 &&
                       fabs(tw - g_gpopup.anim_w) < 0.5 &&
@@ -7643,6 +7870,438 @@ wspop_hit_test(double px, double py)
 }
 
 /* ---------------------------------------------------------------------------
+ * Radio toggles (Wi-Fi / Bluetooth) in the notification panel's
+ * quick-actions card.
+ *
+ * These are the same D-Bus calls jtnetworks makes: NetworkManager's
+ * WirelessEnabled property (the property libnm sets under the hood for its
+ * Wi-Fi toggle) and BlueZ Adapter1.Powered via Properties.Set. JTLab talks
+ * to the system bus directly over GDBus instead of taking a libnm
+ * dependency just for two properties, and follows PropertiesChanged so
+ * the buttons also track toggles made elsewhere (jtnetworks, nmcli,
+ * bluetoothctl, ...). State is re-read whenever the panel opens, which
+ * covers anything a missed signal left behind.
+ *
+ * Airplane mode is a dummy button for now: it is drawn in the same row
+ * but no backend is hooked up to it, so it never lights up and clicks on
+ * it do nothing.
+ * ------------------------------------------------------------------------- */
+
+#define RADIO_NM_SERVICE    "org.freedesktop.NetworkManager"
+#define RADIO_NM_PATH       "/org/freedesktop/NetworkManager"
+#define RADIO_NM_IFACE      "org.freedesktop.NetworkManager"
+#define RADIO_BT_SERVICE    "org.bluez"
+/* BlueZ's ObjectManager lives at the root path (adapters are object
+ * paths below it, e.g. /org/bluez/hci0) -- GetManagedObjects and the
+ * InterfacesAdded/Removed signals are all served from "/" there. */
+#define RADIO_BT_ROOT       "/"
+#define RADIO_BT_IFACE      "org.bluez.Adapter1"
+#define RADIO_PROPS_IFACE   "org.freedesktop.DBus.Properties"
+#define RADIO_OBJMAN_IFACE  "org.freedesktop.DBus.ObjectManager"
+#define RADIO_TIMEOUT_MS    5000
+#define RADIO_BT_MANAGED_OBJECTS_TYPE "(a{oa{sa{sv}}})"
+
+enum { RADIO_WIFI = 0, RADIO_BLUETOOTH = 1, RADIO_AIRPLANE = 2, RADIO_COUNT = 3 };
+
+struct radio_state {
+    GDBusConnection *bus;           /* system bus */
+    GCancellable *cancel;           /* cancels every in-flight radio call */
+    guint wifi_sig;                 /* NM PropertiesChanged */
+    guint bt_sig;                   /* BlueZ Adapter1 PropertiesChanged */
+    guint bt_added_sig;             /* BlueZ InterfacesAdded */
+    guint bt_removed_sig;           /* BlueZ InterfacesRemoved */
+    int wifi_on, wifi_known;
+    int bt_on, bt_known;
+    int wifi_pending, bt_pending;   /* our own write is still in flight */
+    int bt_refresh_inflight;        /* a GetManagedObjects is outstanding */
+    int bt_refresh_again;           /* ...and another was asked for meanwhile */
+    /* Selected BlueZ adapter object path, "" until one is discovered.
+     * Kept across refreshes (like jtnetworks) so a powered-off adapter
+     * stays the toggle target instead of hopping to another adapter. */
+    char bt_adapter_path[256];
+};
+
+static struct radio_state g_radio = { 0 };
+
+static void radio_wifi_refresh(void);
+static void radio_bt_refresh(void);
+static void radio_set_refresh_later(int which);
+
+static void
+radio_wifi_get_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)user_data;
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err);
+    if (!reply) {
+        if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            /* NetworkManager is unreachable (or has no wireless): the
+             * button drops to its unknown/dimmed state. */
+            g_radio.wifi_known = 0;
+            render_request();
+        }
+        g_clear_error(&err);
+        return;
+    }
+    GVariant *inner = g_variant_get_child_value(reply, 0);
+    GVariant *value = inner ? g_variant_get_variant(inner) : NULL;
+    if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) {
+        /* While our own Set is in flight its optimistic value wins; a
+         * Get that raced it could still read the pre-toggle state. */
+        if (!g_radio.wifi_pending)
+            g_radio.wifi_on = g_variant_get_boolean(value) ? 1 : 0;
+        g_radio.wifi_known = 1;
+        render_request();
+    }
+    if (value) g_variant_unref(value);
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(reply);
+}
+
+struct radio_bt_adapter {
+    char path[256];
+    int powered;
+};
+
+static void
+radio_bt_get_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)user_data;
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err);
+    g_radio.bt_refresh_inflight = 0;
+    if (!reply) {
+        if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_radio.bt_known = 0;
+            g_radio.bt_adapter_path[0] = 0;
+            render_request();
+        }
+        g_clear_error(&err);
+        if (g_radio.bt_refresh_again) {
+            g_radio.bt_refresh_again = 0;
+            radio_bt_refresh();
+        }
+        return;
+    }
+
+    struct radio_bt_adapter adapters[8];
+    int n_adapters = 0;
+    GVariantIter *objects = NULL;
+    g_variant_get(reply, RADIO_BT_MANAGED_OBJECTS_TYPE, &objects);
+    const char *path = NULL;
+    GVariantIter *ifaces = NULL;
+    while (objects && g_variant_iter_next(objects, "{&oa{sa{sv}}}", &path, &ifaces)) {
+        const char *iface = NULL;
+        GVariant *props = NULL;
+        while (g_variant_iter_next(ifaces, "{&s@a{sv}}", &iface, &props)) {
+            if (!g_strcmp0(iface, RADIO_BT_IFACE) &&
+                n_adapters < (int)(sizeof(adapters) / sizeof(adapters[0]))) {
+                struct radio_bt_adapter *ad = &adapters[n_adapters++];
+                gboolean powered = FALSE;
+                snprintf(ad->path, sizeof(ad->path), "%s", path ? path : "");
+                g_variant_lookup(props, "Powered", "b", &powered);
+                ad->powered = powered ? 1 : 0;
+            }
+            g_variant_unref(props);
+        }
+        g_variant_iter_free(ifaces);
+    }
+    if (objects) g_variant_iter_free(objects);
+    g_variant_unref(reply);
+
+    /* Bubble sort by object path: a handful of adapters at most, and a
+     * stable order keeps the "first powered adapter" pick predictable. */
+    for (int i = 0; i < n_adapters; i++) {
+        for (int j = i + 1; j < n_adapters; j++) {
+            if (strcmp(adapters[j].path, adapters[i].path) < 0) {
+                struct radio_bt_adapter tmp = adapters[i];
+                adapters[i] = adapters[j];
+                adapters[j] = tmp;
+            }
+        }
+    }
+
+    int sel = -1;
+    for (int i = 0; i < n_adapters; i++) {
+        if (!g_strcmp0(adapters[i].path, g_radio.bt_adapter_path)) {
+            sel = i;
+            break;
+        }
+    }
+    if (sel < 0) {
+        for (int i = 0; i < n_adapters; i++) {
+            if (adapters[i].powered) {
+                sel = i;
+                break;
+            }
+        }
+        if (sel < 0 && n_adapters > 0)
+            sel = 0;
+    }
+
+    if (sel >= 0) {
+        snprintf(g_radio.bt_adapter_path, sizeof(g_radio.bt_adapter_path),
+                 "%s", adapters[sel].path);
+        if (!g_radio.bt_pending)
+            g_radio.bt_on = adapters[sel].powered;
+        g_radio.bt_known = 1;
+    } else {
+        g_radio.bt_on = 0;
+        g_radio.bt_known = 0;
+        g_radio.bt_adapter_path[0] = 0;
+    }
+    render_request();
+    if (g_radio.bt_refresh_again) {
+        g_radio.bt_refresh_again = 0;
+        radio_bt_refresh();
+    }
+}
+
+static void
+radio_wifi_refresh(void)
+{
+    if (!g_radio.bus) return;
+    g_dbus_connection_call(g_radio.bus, RADIO_NM_SERVICE, RADIO_NM_PATH,
+        RADIO_PROPS_IFACE, "Get",
+        g_variant_new("(ss)", RADIO_NM_IFACE, "WirelessEnabled"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_wifi_get_cb, NULL);
+}
+
+static void
+radio_bt_refresh(void)
+{
+    if (!g_radio.bus) return;
+    /* Coalesce: a discovery burst fires InterfacesAdded for every device
+     * BlueZ sees, and each one used to stack another GetManagedObjects
+     * round trip. One in flight is enough; the reply re-checks the flag. */
+    if (g_radio.bt_refresh_inflight) {
+        g_radio.bt_refresh_again = 1;
+        return;
+    }
+    g_radio.bt_refresh_inflight = 1;
+    g_dbus_connection_call(g_radio.bus, RADIO_BT_SERVICE, RADIO_BT_ROOT,
+        RADIO_OBJMAN_IFACE, "GetManagedObjects", NULL,
+        G_VARIANT_TYPE(RADIO_BT_MANAGED_OBJECTS_TYPE),
+        G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_bt_get_cb, NULL);
+}
+
+static void
+radio_set_refresh_later(int which)
+{
+    if (which == RADIO_WIFI)
+        radio_wifi_refresh();
+    else
+        radio_bt_refresh();
+}
+
+static void
+radio_set_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    int which = (int)(intptr_t)user_data;
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err);
+    if (reply) g_variant_unref(reply);
+    int failed = err != NULL;
+    int cancelled = err && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+    g_clear_error(&err);
+
+    if (which == RADIO_WIFI) {
+        if (g_radio.wifi_pending > 0) g_radio.wifi_pending--;
+    } else {
+        if (g_radio.bt_pending > 0) g_radio.bt_pending--;
+    }
+    /* A rejected write leaves the optimistic value wrong: fall back to
+     * the real radio state instead of showing the toggle we asked for. */
+    if (failed && !cancelled)
+        radio_set_refresh_later(which);
+    render_request();
+}
+
+/* PropertiesChanged on both radios: (interface, changed, invalidated).
+ * user_data is the RADIO_* index of the radio the subscription follows. */
+static void
+radio_props_changed_cb(GDBusConnection *connection, const gchar *sender_name,
+                       const gchar *object_path, const gchar *interface_name,
+                       const gchar *signal_name, GVariant *parameters,
+                       gpointer user_data)
+{
+    (void)connection; (void)sender_name; (void)interface_name;
+    (void)signal_name;
+    int which = (int)(intptr_t)user_data;
+    const gchar *iface = NULL;
+    g_variant_get_child(parameters, 0, "&s", &iface);
+    const char *want = which == RADIO_WIFI ? RADIO_NM_IFACE : RADIO_BT_IFACE;
+    if (!iface || strcmp(iface, want) != 0) return;
+
+    GVariant *changed = g_variant_get_child_value(parameters, 1);
+    gboolean on = FALSE;
+    if (which == RADIO_WIFI) {
+        if (changed && g_variant_lookup(changed, "WirelessEnabled", "b", &on)) {
+            g_radio.wifi_known = 1;
+            if (!g_radio.wifi_pending)
+                g_radio.wifi_on = on ? 1 : 0;
+            render_request();
+        }
+    } else {
+        if (changed && g_variant_lookup(changed, "Powered", "b", &on)) {
+            g_radio.bt_known = 1;
+            if (!g_radio.bt_pending)
+                g_radio.bt_on = on ? 1 : 0;
+            /* Adopt a signalled adapter only until a selection exists;
+             * GetManagedObjects stays the authority for which adapter
+             * the button toggles. */
+            if (!g_radio.bt_adapter_path[0] && object_path)
+                snprintf(g_radio.bt_adapter_path,
+                         sizeof(g_radio.bt_adapter_path), "%s", object_path);
+            render_request();
+        }
+    }
+    if (changed) g_variant_unref(changed);
+}
+
+static void
+radio_bt_objects_cb(GDBusConnection *connection, const gchar *sender_name,
+                    const gchar *object_path, const gchar *interface_name,
+                    const gchar *signal_name, GVariant *parameters,
+                    gpointer user_data)
+{
+    (void)connection; (void)sender_name; (void)object_path;
+    (void)interface_name; (void)signal_name; (void)parameters;
+    (void)user_data;
+    /* An adapter appeared or vanished: re-read the managed objects. */
+    radio_bt_refresh();
+}
+
+static void
+radio_subscribe_all(void)
+{
+    g_radio.wifi_sig = g_dbus_connection_signal_subscribe(
+        g_radio.bus, RADIO_NM_SERVICE, RADIO_PROPS_IFACE, "PropertiesChanged",
+        RADIO_NM_PATH, RADIO_NM_IFACE, G_DBUS_SIGNAL_FLAGS_NONE,
+        radio_props_changed_cb, (gpointer)(intptr_t)RADIO_WIFI, NULL);
+    g_radio.bt_sig = g_dbus_connection_signal_subscribe(
+        g_radio.bus, RADIO_BT_SERVICE, RADIO_PROPS_IFACE, "PropertiesChanged",
+        NULL, RADIO_BT_IFACE, G_DBUS_SIGNAL_FLAGS_NONE,
+        radio_props_changed_cb, (gpointer)(intptr_t)RADIO_BLUETOOTH, NULL);
+    g_radio.bt_added_sig = g_dbus_connection_signal_subscribe(
+        g_radio.bus, RADIO_BT_SERVICE, RADIO_OBJMAN_IFACE, "InterfacesAdded",
+        RADIO_BT_ROOT, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        radio_bt_objects_cb, NULL, NULL);
+    g_radio.bt_removed_sig = g_dbus_connection_signal_subscribe(
+        g_radio.bus, RADIO_BT_SERVICE, RADIO_OBJMAN_IFACE, "InterfacesRemoved",
+        RADIO_BT_ROOT, NULL, G_DBUS_SIGNAL_FLAGS_NONE,
+        radio_bt_objects_cb, NULL, NULL);
+}
+
+/* Connect to the system bus (once) and follow both radios. Safe to call
+ * repeatedly: later calls only re-read the state, so a bus that was down
+ * at startup is picked up again when the panel next opens. */
+static void
+radio_ensure(void)
+{
+    if (!g_sni.glib_ctx) {
+        g_sni.glib_ctx = g_main_context_new();
+        g_main_context_push_thread_default(g_sni.glib_ctx);
+    }
+    if (!g_radio.cancel)
+        g_radio.cancel = g_cancellable_new();
+    if (!g_radio.bus) {
+        GError *err = NULL;
+        g_radio.bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &err);
+        if (!g_radio.bus) {
+            g_clear_error(&err);
+            return;
+        }
+        radio_subscribe_all();
+    }
+    radio_wifi_refresh();
+    radio_bt_refresh();
+}
+
+static void
+radio_init(void)
+{
+    radio_ensure();
+}
+
+static void
+radio_refresh_all(void)
+{
+    radio_ensure();
+}
+
+static void
+radio_shutdown(void)
+{
+    if (g_radio.cancel)
+        g_cancellable_cancel(g_radio.cancel);
+    if (g_radio.bus) {
+        if (g_radio.wifi_sig)
+            g_dbus_connection_signal_unsubscribe(g_radio.bus, g_radio.wifi_sig);
+        if (g_radio.bt_sig)
+            g_dbus_connection_signal_unsubscribe(g_radio.bus, g_radio.bt_sig);
+        if (g_radio.bt_added_sig)
+            g_dbus_connection_signal_unsubscribe(g_radio.bus, g_radio.bt_added_sig);
+        if (g_radio.bt_removed_sig)
+            g_dbus_connection_signal_unsubscribe(g_radio.bus, g_radio.bt_removed_sig);
+        g_radio.wifi_sig = g_radio.bt_sig = 0;
+        g_radio.bt_added_sig = g_radio.bt_removed_sig = 0;
+        g_clear_object(&g_radio.bus);
+    }
+    g_clear_object(&g_radio.cancel);
+    g_radio.wifi_on = g_radio.wifi_known = 0;
+    g_radio.bt_on = g_radio.bt_known = 0;
+    g_radio.wifi_pending = g_radio.bt_pending = 0;
+    g_radio.bt_refresh_inflight = g_radio.bt_refresh_again = 0;
+    g_radio.bt_adapter_path[0] = 0;
+}
+
+static void
+radio_wifi_toggle(void)
+{
+    radio_ensure();
+    if (!g_radio.bus || !g_radio.wifi_known) {
+        radio_wifi_refresh();
+        return;
+    }
+    int on = !g_radio.wifi_on;
+    g_radio.wifi_on = on;    /* optimistic; the Set reply reconciles */
+    g_radio.wifi_pending++;
+    g_dbus_connection_call(g_radio.bus, RADIO_NM_SERVICE, RADIO_NM_PATH,
+        RADIO_PROPS_IFACE, "Set",
+        g_variant_new("(ssv)", RADIO_NM_IFACE, "WirelessEnabled",
+                      g_variant_new_boolean(on)),
+        NULL, G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_set_cb, (gpointer)(intptr_t)RADIO_WIFI);
+    render_request();
+}
+
+static void
+radio_bt_toggle(void)
+{
+    radio_ensure();
+    if (!g_radio.bus || !g_radio.bt_known || !g_radio.bt_adapter_path[0]) {
+        radio_bt_refresh();
+        return;
+    }
+    int on = !g_radio.bt_on;
+    g_radio.bt_on = on;      /* optimistic, like jtnetworks */
+    g_radio.bt_pending++;
+    g_dbus_connection_call(g_radio.bus, RADIO_BT_SERVICE,
+        g_radio.bt_adapter_path, RADIO_PROPS_IFACE, "Set",
+        g_variant_new("(ssv)", RADIO_BT_IFACE, "Powered",
+                      g_variant_new_boolean(on)),
+        NULL, G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_set_cb, (gpointer)(intptr_t)RADIO_BLUETOOTH);
+    render_request();
+}
+
+/* ---------------------------------------------------------------------------
  * Night light (blue filter) helpers
  * ------------------------------------------------------------------------- */
 
@@ -8347,6 +9006,7 @@ struct notif_popup {
     int hover_action;
     int hover_night;
     int hover_night_toggle;
+    int hover_radio;            /* RADIO_* index, -1 = none */
 };
 
 static struct notif_popup g_npop = { 0 };
@@ -8364,6 +9024,11 @@ static PangoFontDescription *g_notif_fd;
 struct wall_entry {
     char path[512];
     char name[64];
+    /* Source identity captured at scan time: a cached thumbnail is
+     * only reused for a file whose mtime and size still match. */
+    long long mtime_sec;
+    long long mtime_nsec;
+    long long size;
     cairo_surface_t *thumb;
 };
 
@@ -8414,6 +9079,7 @@ static void draw_hover_circle(cairo_t *cr, double cx, double cy,
                               double icon_sz, double pad);
 static PangoFontDescription *notif_font(void);
 static void notif_entry_layouts_drop(struct notif_entry *e);
+static void notif_entry_layouts_warm(struct notif_entry *e);
 static void notif_layouts_drop_all(void);
 
 static int
@@ -8567,14 +9233,33 @@ notif_nowplay_card_h(void)
 #define NOTIF_ACTIONS_COUNT 3
 #define NOTIF_ACTION_H 48.0
 #define NOTIF_NL_GAP 8.0
+#define NOTIF_RADIO_H 48.0
 
 static double
 notif_actions_card_h(void)
 {
     /* Night light block on top, then the Speedtest / Wallpaper / Screenshot
-     * buttons, with the card's inner padding around the whole stack. */
+     * buttons, then the Wi-Fi / Bluetooth / Airplane row at the bottom of
+     * the card, with the card's inner padding around the whole stack. */
     return NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP +
-           NOTIF_ACTION_H + NOTIF_BOX_PAD;
+           NOTIF_ACTION_H + NOTIF_NL_GAP + NOTIF_RADIO_H + NOTIF_BOX_PAD;
+}
+
+/* Top of the quick-actions card, pinned below the Now Playing card. One
+ * derivation for drawing and hit-testing so the two cannot drift. */
+static double
+notif_actions_card_y(void)
+{
+    return g_npop.y + g_npop.list_y + g_npop.list_h + NOTIF_BOX_GAP +
+           notif_nowplay_card_h() + NOTIF_BOX_GAP;
+}
+
+/* Top of the radio row at the bottom of the quick-actions card. */
+static double
+notif_radio_row_y(void)
+{
+    return notif_actions_card_y() + NOTIF_BOX_PAD + BLUE_BOX_H +
+           NOTIF_NL_GAP + NOTIF_ACTION_H + NOTIF_NL_GAP;
 }
 
 /* Height of everything pinned below the notification list: the Now Playing
@@ -8738,6 +9423,9 @@ notifpop_open(void)
         g_notifs[i].unread = 0;
     notif_store_save();
     mpris_refresh();
+    /* Re-read the radios so the toggle row reflects anything changed
+     * while the panel was closed (signals normally keep it current). */
+    radio_refresh_all();
     notifpop_recalc_layout();
     wlp_reposition();
     g_npop_slide_pending = 1;
@@ -8769,6 +9457,7 @@ notifpop_clear_state(void)
     g_npop.hover_action = -1;
     g_npop.hover_night = 0;
     g_npop.hover_night_toggle = 0;
+    g_npop.hover_radio = -1;
     wlp_reposition();
 }
 
@@ -8829,6 +9518,7 @@ notifpop_close(void)
     g_npop.hover_action = -1;
     g_npop.hover_night = 0;
     g_npop.hover_night_toggle = 0;
+    g_npop.hover_radio = -1;
     wlp_reposition();
 
     double dist = g_bar.width - g_npop.x;
@@ -8924,6 +9614,25 @@ notifpop_action_hit_test(double px, double py)
     return -1;
 }
 
+/* The Wi-Fi / Bluetooth / Airplane row at the bottom of the quick-actions
+ * card. Same three-across split as the action buttons above it. */
+static int
+notifpop_radio_hit_test(double px, double py)
+{
+    if (!g_npop.open || g_npop.closing) return -1;
+    double card_x = g_npop.rows_x;
+    double card_w = g_npop.rows_w;
+    double gap = 8.0;
+    double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
+    double y0 = notif_radio_row_y();
+    for (int i = 0; i < RADIO_COUNT; i++) {
+        double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
+        if (in_rect(px, py, bx, y0, btn_w, NOTIF_RADIO_H))
+            return i;
+    }
+    return -1;
+}
+
 
 /* Focus the first toplevel owned by app_id.  Returns 1 if one was found (and
  * activated), 0 if the app has no window yet. */
@@ -8950,6 +9659,34 @@ launch_or_focus_app(const char *app_id, const char *cmd, int64_t *launched_at_ms
         *launched_at_ms = now_ms();
     }
 }
+
+/* Open jtnetworks on a specific tab (the radio buttons' right-click).
+ * A running window is focused and switched over its control socket; a
+ * fresh launch carries the tab as an argument alongside the accent, so
+ * it opens on that tab straight away. */
+static void
+launch_or_focus_jtnetworks_tab(int bluetooth)
+{
+    static int64_t launched_at_ms;
+    if (focus_app_window("jtnetworks")) {
+        theme_send_line("jtnetworks",
+                        bluetooth ? "tab bluetooth\n" : "tab wifi\n");
+        return;
+    }
+    if (now_ms() - launched_at_ms <= 1500)
+        return;
+    char cmd[768];
+    int n = snprintf(cmd, sizeof(cmd), "%s '#%06X' %s", NETWORKS_CMD,
+                     g_theme.accent & 0xFFFFFF,
+                     bluetooth ? "bluetooth" : "wifi");
+    if (n < 0 || (size_t)n >= sizeof(cmd))
+        return;
+    if (rainbow_timer_id != 0 && (size_t)n + sizeof(" rainbow") <= sizeof(cmd))
+        memcpy(cmd + n, " rainbow", sizeof(" rainbow"));
+    run_cmd(cmd, 0);
+    launched_at_ms = now_ms();
+}
+
 static void
 notifpop_action_activate(int idx)
 {
@@ -9114,6 +9851,8 @@ notif_add(const char *app_name, const char *app_id, const char *summary,
     g_strlcpy(e->app_id, app_id ? app_id : "", sizeof(e->app_id));
     g_strlcpy(e->summary, summary ? summary : "", sizeof(e->summary));
     g_strlcpy(e->body, body ? body : "", sizeof(e->body));
+    /* Shape the row text at arrival, not at next panel open. */
+    notif_entry_layouts_warm(e);
     notif_store_save();
     if (g_npop.open)
         notifpop_recalc_layout();
@@ -9161,7 +9900,11 @@ notifpop_hover_refresh(int on_bar)
     int old_action = g_npop.hover_action;
     int old_night = g_npop.hover_night;
     int old_night_toggle = g_npop.hover_night_toggle;
-    if (g_npop.open) {
+    int old_radio = g_npop.hover_radio;
+    /* A sheet sliding closed takes no input: its drawn position is in
+     * transit, so hit tests at rest coords would highlight the wrong rows
+     * (and could overlap a popup that just took over underneath it). */
+    if (g_npop.open && !g_npop.closing) {
         g_npop.hover_action = on_bar ? notifpop_action_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_ctrl = on_bar ? notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_row = on_bar
@@ -9174,6 +9917,8 @@ notifpop_hover_refresh(int on_bar)
             ? notifpop_night_area_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_night_toggle = on_bar
             ? notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
+        g_npop.hover_radio = on_bar
+            ? notifpop_radio_hit_test(g_pointer.x, g_pointer.y) : -1;
     } else {
         g_npop.hover_row = -1;
         g_npop.hover_trash = 0;
@@ -9182,12 +9927,14 @@ notifpop_hover_refresh(int on_bar)
         g_npop.hover_action = -1;
         g_npop.hover_night = 0;
         g_npop.hover_night_toggle = 0;
+        g_npop.hover_radio = -1;
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
            old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl ||
            old_action != g_npop.hover_action ||
            old_night != g_npop.hover_night ||
-           old_night_toggle != g_npop.hover_night_toggle;
+           old_night_toggle != g_npop.hover_night_toggle ||
+           old_radio != g_npop.hover_radio;
 }
 
 static PangoFontDescription *
@@ -9207,34 +9954,76 @@ notif_font(void)
 
 /* --- Wallpaper browser popup --------------------------------------------- */
 
+/* Release one entry's thumbnail surface and any loader-staged pixbuf
+ * still waiting to be converted. The entry slot itself is the
+ * caller's problem. */
+static void
+wlp_free_entry(int i)
+{
+    if (g_wlp.entries[i].thumb) {
+        cairo_surface_destroy(g_wlp.entries[i].thumb);
+        g_wlp.entries[i].thumb = NULL;
+    }
+    GdkPixbuf *pb = atomic_exchange(&g_wlp.staging[i].pb, NULL);
+    if (pb)
+        g_object_unref(pb);
+}
+
 static void
 wlp_free_thumbs(void)
 {
-    for (int i = 0; i < g_wlp.n_entries; i++) {
-        if (g_wlp.entries[i].thumb)
-            cairo_surface_destroy(g_wlp.entries[i].thumb);
-        GdkPixbuf *pb = atomic_exchange(&g_wlp.staging[i].pb, NULL);
-        if (pb)
-            g_object_unref(pb);
-        g_wlp.entries[i].thumb = NULL;
-    }
+    for (int i = 0; i < g_wlp.n_entries; i++)
+        wlp_free_entry(i);
     g_wlp.n_entries = 0;
     atomic_store(&g_wlp.loaded_count, 0);
-    /* Thumbnail staging pixbufs can be large while they are decoded; release
-     * whatever the loader left behind as soon as the browser closes. */
+    /* Thumbnail staging pixbufs can be large while they are decoded; return
+     * the pages they were decoded into. */
     heap_return_pages();
 }
 
+/* Move pixbufs the loader thread has staged into cairo thumbnail
+ * surfaces. Main thread only (the draw loop and the startup-preload
+ * conversion in sys_tick both call this). Returns the number
+ * converted. Entries already thumbed and entries still loading are
+ * skipped, so this is a cheap no-op once everything is resident. */
 static int
-wlp_cmp_mtime(const void *a, const void *b)
+wlp_consume_staging(void)
 {
-    const struct wall_entry *ea = a, *eb = b;
-    struct stat sa, sb;
-    stat(ea->path, &sa);
-    stat(eb->path, &sb);
-    if (sb.st_mtime > sa.st_mtime) return 1;
-    if (sb.st_mtime < sa.st_mtime) return -1;
-    return 0;
+    int converted = 0;
+    for (int i = 0; i < g_wlp.n_entries; i++) {
+        if (g_wlp.entries[i].thumb) continue;
+        GdkPixbuf *pb = atomic_exchange(&g_wlp.staging[i].pb, NULL);
+        if (pb) {
+            g_wlp.entries[i].thumb = surface_from_pixbuf(pb);
+            g_object_unref(pb);
+            converted++;
+        }
+    }
+    return converted;
+}
+
+/* One directory row found by wlp_scan, with the source identity the
+ * resident thumbnail cache is validated against. */
+struct wall_scan_entry {
+    char path[512];
+    char name[64];
+    long long mtime_sec;
+    long long mtime_nsec;
+    long long size;
+};
+
+/* Newest first; the path tie-break keeps the order stable between
+ * scans (qsort is not stable, and identical-mtime entries would
+ * otherwise shuffle slots between opens). */
+static int
+wlp_cmp_scan(const void *a, const void *b)
+{
+    const struct wall_scan_entry *ea = a, *eb = b;
+    if (ea->mtime_sec != eb->mtime_sec)
+        return ea->mtime_sec < eb->mtime_sec ? 1 : -1;
+    if (ea->mtime_nsec != eb->mtime_nsec)
+        return ea->mtime_nsec < eb->mtime_nsec ? 1 : -1;
+    return strcmp(ea->path, eb->path);
 }
 
 /* Wallpapers live in <home>/Wallpapers. Build the path at runtime instead of
@@ -9251,39 +10040,122 @@ wlp_wallpaper_dir(void)
     return dir;
 }
 
+/* Rebuild the entry list from the wallpaper directory, newest first.
+ * Runs on the main thread with no loader running (callers join it
+ * first). A file that is still there with the same mtime and size as
+ * when its thumbnail was loaded carries its thumbnail (surface or
+ * staged pixbuf) over to its new slot -- that is what keeps the
+ * browser's thumbnails resident across opens instead of re-decoding
+ * them every time. New and changed files get no thumbnail (the
+ * loader fills those); removed files have theirs freed. The
+ * directory read itself is the only per-open cost left, and it is
+ * just names plus one stat per file. */
 static void
 wlp_scan(void)
 {
-    if (g_wlp.n_entries > 0) return;
+    struct wall_scan_entry *found = g_new0(struct wall_scan_entry, WLP_MAX);
+    struct wall_entry *fresh = g_new0(struct wall_entry, WLP_MAX);
+    GdkPixbuf **taken = g_new0(GdkPixbuf *, WLP_MAX);
+    int *match = g_new(int, WLP_MAX);
+    char *claimed = g_new0(char, WLP_MAX);
+    int n_found = 0;
 
     const char *wdir = wlp_wallpaper_dir();
     DIR *dir = opendir(wdir);
-    if (!dir) return;
+    if (dir) {
+        struct dirent *entry;
+        while ((entry = readdir(dir)) != NULL && n_found < WLP_MAX) {
+            if (entry->d_type != DT_REG) continue;
+            const char *n = entry->d_name;
+            int l = (int)strlen(n);
+            if (l < 5) continue;
+            const char *dot = strrchr(n, '.');
+            if (!dot || (strcmp(dot, ".jpg") != 0 && strcmp(dot, ".png") != 0 &&
+                strcmp(dot, ".jpeg") != 0 && strcmp(dot, ".webp") != 0))
+                continue;
 
-    struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL && g_wlp.n_entries < WLP_MAX) {
-        if (entry->d_type != DT_REG) continue;
-        const char *n = entry->d_name;
-        int l = (int)strlen(n);
-        if (l < 5) continue;
-        const char *dot = strrchr(n, '.');
-        if (!dot || (strcmp(dot, ".jpg") != 0 && strcmp(dot, ".png") != 0 &&
-            strcmp(dot, ".jpeg") != 0 && strcmp(dot, ".webp") != 0))
-            continue;
-
-        struct wall_entry *we = &g_wlp.entries[g_wlp.n_entries];
-        snprintf(we->path, sizeof(we->path), "%s%s", wdir, n);
-        snprintf(we->name, sizeof(we->name), "%.*s", (int)(l > 20 ? 17 : l), n);
-        if (l > 20) strcat(we->name, "...");
-        we->thumb = NULL;
-        /* staging atomics are already initialized (statically or by a prior
-         * scan); atomic_init() on an initialized object is undefined behavior. */
-        atomic_store(&g_wlp.staging[g_wlp.n_entries].pb, NULL);
-        g_wlp.n_entries++;
+            struct wall_scan_entry *fe = &found[n_found];
+            snprintf(fe->path, sizeof(fe->path), "%s%s", wdir, n);
+            struct stat st;
+            if (stat(fe->path, &st) != 0) continue;
+            snprintf(fe->name, sizeof(fe->name), "%.*s",
+                     (int)(l > 20 ? 17 : l), n);
+            if (l > 20) strcat(fe->name, "...");
+            fe->mtime_sec = (long long)st.st_mtim.tv_sec;
+            fe->mtime_nsec = (long long)st.st_mtim.tv_nsec;
+            fe->size = (long long)st.st_size;
+            n_found++;
+        }
+        closedir(dir);
     }
-    closedir(dir);
+    if (n_found > 1)
+        qsort(found, (size_t)n_found, sizeof(found[0]), wlp_cmp_scan);
 
-    qsort(g_wlp.entries, (size_t)g_wlp.n_entries, sizeof(struct wall_entry), wlp_cmp_mtime);
+    int n_old = g_wlp.n_entries;
+    for (int j = 0; j < n_found; j++) {
+        match[j] = -1;
+        for (int i = 0; i < n_old; i++) {
+            struct wall_entry *oe = &g_wlp.entries[i];
+            if (!claimed[i] && !strcmp(oe->path, found[j].path) &&
+                oe->mtime_sec == found[j].mtime_sec &&
+                oe->mtime_nsec == found[j].mtime_nsec &&
+                oe->size == found[j].size) {
+                match[j] = i;
+                claimed[i] = 1;
+                break;
+            }
+        }
+    }
+
+    /* Pull every carried pixbuf out of its old staging slot before
+     * any slot is rewritten or freed, so a transfer cannot clobber a
+     * pixbuf that has not moved yet. */
+    for (int j = 0; j < n_found; j++) {
+        if (match[j] >= 0)
+            taken[j] = atomic_exchange(&g_wlp.staging[match[j]].pb, NULL);
+    }
+
+    int dropped = 0;
+    for (int i = 0; i < n_old; i++) {
+        if (!claimed[i]) {
+            wlp_free_entry(i);
+            dropped++;
+        }
+    }
+
+    int ready = 0;
+    for (int j = 0; j < n_found; j++) {
+        struct wall_entry *fe = &fresh[j];
+        if (match[j] >= 0) {
+            *fe = g_wlp.entries[match[j]];
+            atomic_store(&g_wlp.staging[j].pb, taken[j]);
+        } else {
+            snprintf(fe->path, sizeof(fe->path), "%s", found[j].path);
+            snprintf(fe->name, sizeof(fe->name), "%s", found[j].name);
+            fe->mtime_sec = found[j].mtime_sec;
+            fe->mtime_nsec = found[j].mtime_nsec;
+            fe->size = found[j].size;
+            fe->thumb = NULL;
+            /* staging atomics are already initialized (statically or by
+             * a prior scan); atomic_init() on an initialized object is
+             * undefined behavior. */
+            atomic_store(&g_wlp.staging[j].pb, NULL);
+        }
+        if (fe->thumb || atomic_load(&g_wlp.staging[j].pb))
+            ready++;
+    }
+    if (n_found > 0)
+        memcpy(g_wlp.entries, fresh, (size_t)n_found * sizeof(fresh[0]));
+    g_wlp.n_entries = n_found;
+    atomic_store(&g_wlp.loaded_count, ready);
+
+    g_free(found);
+    g_free(fresh);
+    g_free(taken);
+    g_free(match);
+    g_free(claimed);
+    if (dropped)
+        heap_return_pages();
 }
 
 /* Wallpaper caches live under ~/.cache/jt/JTLab/wallpapers. Rendered images
@@ -9412,12 +10284,22 @@ wlp_accent_cache_write(const char *path, unsigned accent)
         unlink(tmp);
 }
 
+/* The loader's work list: entry indices that had neither a resident
+ * thumbnail nor a staged pixbuf when it was snapshotted on the main
+ * thread. Indices stay valid until the loader is joined, and every
+ * rebuild (wlp_scan) joins first, so the loader never chases a
+ * moving list. It owns the job and frees it. */
+struct wlp_load_job {
+    int n;
+    int indices[WLP_MAX];
+};
+
 static gpointer
 wlp_loader_thread(gpointer data)
 {
-    (void)data;
-    int n = g_wlp.n_entries;
-    for (int i = 0; i < n; i++) {
+    struct wlp_load_job *job = data;
+    for (int k = 0; k < job->n; k++) {
+        int i = job->indices[k];
         struct wall_entry *we = &g_wlp.entries[i];
         char cpath[768];
         wlp_thumbnail_cache_path(we->path, cpath, sizeof(cpath));
@@ -9442,7 +10324,44 @@ wlp_loader_thread(gpointer data)
     /* The loaders scale during decode, but the full-size source pixbufs they
      * release on the way are exactly the kind of pages worth returning now. */
     heap_return_pages();
+    g_free(job);
     return NULL;
+}
+
+/* Start the loader for exactly the entries that have no thumbnail
+ * yet (new files, changed files, first run). Main thread only: it
+ * snapshots the work list from thumb/staging state the loader thread
+ * never reads, so there is no race on either side. No-op when a
+ * loader is already running or nothing is missing. */
+static void
+wlp_start_loader(void)
+{
+    if (g_wlp.loader)
+        return;
+    struct wlp_load_job *job = g_new0(struct wlp_load_job, 1);
+    for (int i = 0; i < g_wlp.n_entries; i++) {
+        if (!g_wlp.entries[i].thumb &&
+            !atomic_load(&g_wlp.staging[i].pb))
+            job->indices[job->n++] = i;
+    }
+    if (job->n == 0) {
+        g_free(job);
+        return;
+    }
+    g_wlp.loader = g_thread_new("wlp-load", wlp_loader_thread, job);
+}
+
+/* Load the wallpaper list and every thumbnail at startup, in the
+ * background, and keep them resident for the session. The browser
+ * then opens on already-decoded images and only pays for files that
+ * appeared or changed since. Staged pixbufs are converted to cairo
+ * surfaces on the main thread by wlp_consume_staging() (sys_tick
+ * while closed, the draw loop while open). */
+static void
+wlp_preload(void)
+{
+    wlp_scan();
+    wlp_start_loader();
 }
 
 static int
@@ -9515,7 +10434,9 @@ wlp_open(void)
     g_wlp.scroll = 0;
     g_wlp.anim_px = 0;
     g_wlp.target_px = 0;
-    atomic_store(&g_wlp.loaded_count, 0);
+    /* Rebuilds the list (picking up added/removed/changed files) and
+     * sets loaded_count to however many thumbnails are already
+     * resident or staged; only the missing ones decode below. */
     wlp_scan();
 
     double pw = wlp_width();
@@ -9546,8 +10467,7 @@ wlp_open(void)
         }
     }
 
-    if (g_wlp.n_entries > 0)
-        g_wlp.loader = g_thread_new("wlp-load", wlp_loader_thread, NULL);
+    wlp_start_loader();
 
     popup_size_changed();
 
@@ -9598,11 +10518,12 @@ wlp_finish_close(void)
     g_wlp.closing = 0;
     g_wlp.hover_idx = -1;
     wlp_scroll_anim_cancel();
-    if (g_wlp.loader) {
-        g_thread_join(g_wlp.loader);
-        g_wlp.loader = NULL;
-    }
-    wlp_free_thumbs();
+    /* Thumbnails and a still-running loader deliberately stay alive:
+     * the cache is resident for the session (preloaded at startup),
+     * so closing must not throw it away. The loader writes only
+     * staging atomics, which sys_tick converts while closed; the
+     * next open joins it before rebuilding the entry list, and
+     * teardown joins it before freeing. */
     popup_size_changed();
 }
 
@@ -11061,16 +11982,7 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
     if (!g_wlp.open) return;
 
     int loaded = atomic_load(&g_wlp.loaded_count);
-    int need_render = 0;
-    for (int i = 0; i < g_wlp.n_entries; i++) {
-        if (g_wlp.entries[i].thumb) continue;
-        GdkPixbuf *pb = atomic_exchange(&g_wlp.staging[i].pb, NULL);
-        if (pb) {
-            g_wlp.entries[i].thumb = surface_from_pixbuf(pb);
-            g_object_unref(pb);
-            need_render = 1;
-        }
-    }
+    int need_render = wlp_consume_staging() > 0;
     /* More thumbnails may still be arriving; ask for another flyout frame
      * (paced by fly_frame_pending in main_loop) instead of dirtying the
      * bar surface too -- the bar does not change while thumbnails load. */
@@ -11286,6 +12198,34 @@ notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
     e->layout_text_w = text_w;
 }
 
+/* Shape one entry's layouts now, off the panel-open path: at startup
+ * for everything restored from the store, and in notif_add for each
+ * arrival. The layouts then live in the entry exactly as if the
+ * first draw had built them (same font/width keys), so opening the
+ * panel only blits. Needs a current text_w, hence the recalc --
+ * panel width is fixed, so this is the same value the draw path
+ * will compute. Main thread only. */
+static void
+notif_entry_layouts_warm(struct notif_entry *e)
+{
+    if (!e) return;
+    notifpop_recalc_layout();
+    cairo_surface_t *surf =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t *cr = cairo_create(surf);
+    if (cr && cairo_status(cr) == CAIRO_STATUS_SUCCESS)
+        notif_entry_layouts_ensure(e, cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
+}
+
+static void
+notif_layouts_warm_all(void)
+{
+    for (int i = 0; i < g_n_notifs; i++)
+        notif_entry_layouts_warm(&g_notifs[i]);
+}
+
 static void
 notif_draw_row(cairo_t *cr, int row)
 {
@@ -11331,7 +12271,7 @@ notif_draw_row(cairo_t *cr, int row)
     if (over)
         draw_hover_circle(cr, tcx, tcy, NOTIF_TRASH_ICON, 4);
     cairo_set_source_rgba(cr, COLOR(FG_HEX), over ? 1.0 : 0.6);
-    cairo_set_line_width(cr, 1.5);
+    cairo_set_line_width(cr, WS_ICON_LW);
     cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
     cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
     double s = NOTIF_TRASH_ICON;
@@ -13270,37 +14210,46 @@ sys_draw_bar(cairo_t *cr, double x, double y, double w, double pct,
 static void
 sys_draw_ctrl_glyph(cairo_t *cr, int idx, double cx, double cy)
 {
+    /* Stroked transport glyphs in the same round-cap design as the
+     * bar and panel icons, instead of filled shapes. The caller sets
+     * the source colour. Bars are thick round-capped lines (their
+     * caps restore the old filled height at a shorter span);
+     * triangles are outlines at the panel stroke weight. */
     double h = 10;
-    cairo_new_path(cr);
-    if (idx == 0) {
-        cairo_rectangle(cr, cx - 5, cy - h / 2, 2.5, h);
-        cairo_fill(cr);
-        cairo_move_to(cr, cx - 2, cy);
-        cairo_line_to(cr, cx + 5, cy - h / 2);
-        cairo_line_to(cr, cx + 5, cy + h / 2);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+    if (idx == 0 || idx == 2) {
+        double bar_x = idx == 0 ? cx - 5 : cx + 5;
+        double tip_x = idx == 0 ? cx - 2 : cx + 2;
+        double base_x = idx == 0 ? cx + 5 : cx - 5;
+        cairo_set_line_width(cr, 2.4);
+        cairo_new_path(cr);
+        cairo_move_to(cr, bar_x, cy - h / 2 + 1);
+        cairo_line_to(cr, bar_x, cy + h / 2 - 1);
+        cairo_stroke(cr);
+        cairo_set_line_width(cr, WS_ICON_LW);
+        cairo_new_path(cr);
+        cairo_move_to(cr, tip_x, cy);
+        cairo_line_to(cr, base_x, cy - h / 2);
+        cairo_line_to(cr, base_x, cy + h / 2);
         cairo_close_path(cr);
-        cairo_fill(cr);
-    } else if (idx == 2) {
-        cairo_rectangle(cr, cx + 2.5, cy - h / 2, 2.5, h);
-        cairo_fill(cr);
-        cairo_move_to(cr, cx + 2, cy);
-        cairo_line_to(cr, cx - 5, cy - h / 2);
-        cairo_line_to(cr, cx - 5, cy + h / 2);
-        cairo_close_path(cr);
-        cairo_fill(cr);
+        cairo_stroke(cr);
+    } else if (strcmp(g_sys.status, "Playing") == 0) {
+        cairo_set_line_width(cr, 2.4);
+        cairo_new_path(cr);
+        cairo_move_to(cr, cx - 3.5, cy - h / 2 + 1);
+        cairo_line_to(cr, cx - 3.5, cy + h / 2 - 1);
+        cairo_move_to(cr, cx + 3.5, cy - h / 2 + 1);
+        cairo_line_to(cr, cx + 3.5, cy + h / 2 - 1);
+        cairo_stroke(cr);
     } else {
-        if (strcmp(g_sys.status, "Playing") == 0) {
-            cairo_rectangle(cr, cx - 5, cy - h / 2, 3, h);
-            cairo_fill(cr);
-            cairo_rectangle(cr, cx + 2, cy - h / 2, 3, h);
-            cairo_fill(cr);
-        } else {
-            cairo_move_to(cr, cx - 4, cy - h / 2);
-            cairo_line_to(cr, cx - 4, cy + h / 2);
-            cairo_line_to(cr, cx + 5, cy);
-            cairo_close_path(cr);
-            cairo_fill(cr);
-        }
+        cairo_set_line_width(cr, WS_ICON_LW);
+        cairo_new_path(cr);
+        cairo_move_to(cr, cx - 4, cy - h / 2);
+        cairo_line_to(cr, cx - 4, cy + h / 2);
+        cairo_line_to(cr, cx + 5, cy);
+        cairo_close_path(cr);
+        cairo_stroke(cr);
     }
 }
 
@@ -13418,6 +14367,11 @@ sys_tick(void)
     if (g_app.apps_fd >= 0)
         apps_watch_arm();
     wx_maybe_refresh();
+    /* Convert loader-staged wallpaper pixbufs to resident thumbnails
+     * on the main thread even while the picker is closed (startup
+     * preload, and any loader still finishing after a quick close).
+     * A no-op once everything is converted. */
+    wlp_consume_staging();
     if (!g_sni.dbus_conn) {
         tray_init();
         if (g_sni.dbus_conn)
@@ -13441,6 +14395,74 @@ sys_tick(void)
     }
     if (changed)
         render_request();
+}
+
+/* Build (or reuse) an app's shaped menu-row label. Labels used to be
+ * shaped on the shared scratch layout every frame; now each app
+ * keeps its own, shaped once (warmed at startup, rebuilt only when
+ * the font generation, row text width or ellipsize mode changes --
+ * the keys stored on the entry). Same font (FONT_SIZE via
+ * layout_set_font_size) the draw path applies to the scratch layout,
+ * so the shaped output is identical. Main thread only. */
+static void
+menu_app_name_layout_ensure(struct app_entry *a, cairo_t *cr,
+                            int width_px, int ellipsize)
+{
+    if (a->name_layout && a->layout_gen == g_font_gen &&
+        a->layout_width == width_px &&
+        a->layout_ellipsize == ellipsize) {
+        pango_cairo_update_layout(cr, a->name_layout);
+        return;
+    }
+    if (!g_pango_ctx) {
+        g_pango_ctx = pango_cairo_create_context(cr);
+        if (g_pango_ctx)
+            pango_context_no_antialias(g_pango_ctx);
+    }
+    if (!g_pango_ctx) return;
+
+    g_clear_object(&a->name_layout);
+    a->name_layout = pango_layout_new(g_pango_ctx);
+    if (!a->name_layout) return;
+    pango_cairo_update_layout(cr, a->name_layout);
+    layout_set_font_size(a->name_layout, FONT_SIZE);
+    pango_layout_set_text(a->name_layout, a->name ? a->name : "", -1);
+    pango_layout_set_width(a->name_layout, width_px * PANGO_SCALE);
+    pango_layout_set_ellipsize(a->name_layout,
+                               ellipsize ? PANGO_ELLIPSIZE_END
+                                         : PANGO_ELLIPSIZE_NONE);
+    a->layout_gen = g_font_gen;
+    a->layout_width = width_px;
+    a->layout_ellipsize = ellipsize;
+}
+
+/* Shape every app's menu label at startup, with the same row text
+ * geometry the draw loop computes (icon advance is a constant
+ * MENU_ROW_ICON + 8 there). If the live menu later computes a
+ * different ellipsize mode (filtering changes the scrollbar), the
+ * per-entry key mismatch rebuilds once -- same as a font change. */
+static void
+menu_name_layouts_warm_all(void)
+{
+    if (g_app.n_apps == 0) return;
+    menu_filter_update();
+    int mh = calc_menu_height();
+    int ellipsize = g_app.menu_n > menu_vis_rows(mh - PPADDING) ? 1 : 0;
+    double text_x = MENU_MARGIN_L + POWER_COL_W + MENU_PADDING + 4 +
+                    (MENU_ROW_ICON + 8);
+    double text_max_x = MENU_MARGIN_L + POWER_COL_W + MENU_WIDTH -
+                        MENU_PADDING - 4;
+    int width_px = (int)(text_max_x - text_x);
+    cairo_surface_t *surf =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
+    cairo_t *cr = cairo_create(surf);
+    if (cr && cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+        for (int i = 0; i < g_app.n_apps; i++)
+            menu_app_name_layout_ensure(&g_app.apps[i], cr, width_px,
+                                        ellipsize);
+    }
+    cairo_destroy(cr);
+    cairo_surface_destroy(surf);
 }
 
 static void
@@ -13529,9 +14551,28 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         text_x += draw_icon_fit(cr, g_app.apps[i].icon, text_x, row_y,
                                 0, MENU_ROW_HEIGHT, MENU_ROW_ICON, 0);
 
-        draw_vcenter_text(cr, pl, g_app.apps[i].name, text_x, row_y, MENU_ROW_HEIGHT,
-                          COLOR(MENU_FG_HEX), 1.0,
-                          text_max_x - text_x, has_sb);
+        {
+            /* Cached per-app label (warmed at startup): identical
+             * font/width/ellipsize to the scratch-layout draw this
+             * replaces, including the snapped vertical origin. */
+            int width_px = (int)(text_max_x - text_x);
+            menu_app_name_layout_ensure(&g_app.apps[i], cr, width_px,
+                                        has_sb);
+            PangoLayout *nl = g_app.apps[i].name_layout;
+            if (nl) {
+                int th;
+                pango_layout_get_pixel_size(nl, NULL, &th);
+                cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), 1.0);
+                cairo_move_to(cr, text_x,
+                              snap_px(row_y + (MENU_ROW_HEIGHT - th) / 2.0));
+                pango_cairo_show_layout(cr, nl);
+            } else {
+                draw_vcenter_text(cr, pl, g_app.apps[i].name, text_x,
+                                  row_y, MENU_ROW_HEIGHT,
+                                  COLOR(MENU_FG_HEX), 1.0,
+                                  text_max_x - text_x, has_sb);
+            }
+        }
     }
     if (has_sb) cairo_restore(cr);
 
@@ -14071,18 +15112,26 @@ flyout_other_height(void)
     int vh = g_volpop.open ? volpop_height() : 0;
     int th = g_tm.open ? g_tm.height : 0;
     int wh = g_wspop.open ? wspop_height() : 0;
-    int nh = g_npop.open ? notif_height() : 0;
+    /* A notification sheet sliding closed counts at full height only while
+     * it is the only thing up (so its surface stays up under the slide);
+     * alongside a surviving popup it must not inflate the height that
+     * popup needs -- that height drives fresh-surface sizing and the
+     * close-ease travel capture. The surface itself is never shrunk under
+     * either panel, so excluding it here is safe. */
+    int nh = (g_npop.open && !g_npop.closing) ? notif_height() : 0;
     int ch = g_calpop.open ? calpop_height() : 0;
     int wlh = g_wlp.open ? wlp_height() : 0;
     int xxh = g_wxpop.open ? wxpop_height() : 0;
     /* Flyouts share one strip and are normally mutually exclusive, so the
-     * tallest open panel sets the strip height. Taking the max (instead of the
+     * tallest open panel sets the height. Taking the max (instead of the
      * sum) lets the wallpaper picker overlay the full-height notification
      * panel without pushing the strip off the top of the screen. */
     int base = 0;
     int hs[] = { ph, cph, vh, th, wh, nh, ch, wlh, xxh };
     for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++)
         if (hs[i] > base) base = hs[i];
+    if (base == 0 && g_npop.open && g_npop.closing)
+        base = notif_height();
     if (base == 0) {
         int tip_h = bar_app_tip_popup_h();
         if (tip_h > 0) base = tip_h + 5; /* 5px gap above bar */
@@ -14694,19 +15743,49 @@ night_light_draw(cairo_t *cr)
     rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
     cairo_stroke(cr);
 
-    /* Moon icon (crescent) */
+    /* Moon icon (crescent): one closed path -- the major arc of the
+     * moon disc back along the arc of the offset cut circle between
+     * their two intersection points, the same two-arc trick the
+     * suspend icon uses. This replaces painting a disc and then a
+     * second disc in the panel background colour over it: that
+     * assumed everything under the icon is exactly BG_HEX, which the
+     * card fill (and its hover fill) are not, so the bite showed as a
+     * black disc. A single filled path paints nothing behind the
+     * crescent, on any background. */
     double mr = WS_WP_ICON / 2.0;
     double mx = box_x + 10 + mr;
+    double kx = mx + mr * 0.45;             /* cut circle centre */
+    double ky = hc - mr * 0.15;
+    double kr = mr * 0.72;
+    double dx = kx - mx, dy = ky - hc;
+    double dist = sqrt(dx * dx + dy * dy);
+    double along = (mr * mr - kr * kr + dist * dist) / (2 * dist);
+    double hh = sqrt(fmax(mr * mr - along * along, 0.0));
+    double ux = dx / dist, uy = dy / dist;
+    double base_x = mx + along * ux, base_y = hc + along * uy;
+    /* The two circle intersections; south is the further down-screen
+     * (larger y), north the other. */
+    double p1x = base_x + hh * (-uy), p1y = base_y + hh * ux;
+    double p2x = base_x - hh * (-uy), p2y = base_y - hh * ux;
+    double south_x = p1y > p2y ? p1x : p2x;
+    double south_y = fmax(p1y, p2y);
+    double north_x = p1y > p2y ? p2x : p1x;
+    double north_y = fmin(p1y, p2y);
+    double a_south = atan2(south_y - hc, south_x - mx);
+    double a_north = atan2(north_y - hc, north_x - mx);
+    if (a_south < 0) a_south += 2 * M_PI;
+    if (a_north < 0) a_north += 2 * M_PI;
     cairo_set_source_rgba(cr, COLOR(FG_HEX), ton ? 0.95 : 0.6);
     cairo_new_path(cr);
-    cairo_arc(cr, mx, hc, mr, 0, 2 * M_PI);
-    cairo_fill(cr);
-    if (bl_hover)
-        cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
-    else
-        cairo_set_source_rgba(cr, COLOR(BG_HEX), BG_A);
-    cairo_new_path(cr);
-    cairo_arc(cr, mx + mr * 0.45, hc - mr * 0.15, mr * 0.72, 0, 2 * M_PI);
+    /* Outer boundary: the long way round the disc, through the west
+     * point (a_south < PI < a_north for this offset). */
+    cairo_arc(cr, mx, hc, mr, a_south, a_north);
+    /* Inner boundary: back along the cut circle the short way through
+     * its west point, which is the part inside the disc. */
+    cairo_arc_negative(cr, kx, ky, kr,
+                       atan2(north_y - ky, north_x - kx),
+                       atan2(south_y - ky, south_x - kx));
+    cairo_close_path(cr);
     cairo_fill(cr);
 
     /* Header label */
@@ -14736,6 +15815,149 @@ night_light_draw(cairo_t *cr)
                   tlab, FONT_SIZE,
                   COLOR(FG_HEX), ton ? 0.95 : 0.55,
                   PANGO_ELLIPSIZE_NONE, PANGO_ALIGN_RIGHT);
+}
+
+/* Wi-Fi icon shared by the bar's network status glyph and the
+ * notification panel's Wi-Fi toggle: a filled dot with three arcs
+ * above it (205-335 degrees). Proportions are the bar icon's (drawn
+ * in a 16px box) scaled to sz; the caller sets the source colour and
+ * stroke width/caps, which differ between the bar (1.8px) and the
+ * panel (WS_ICON_LW). cx,cy is the centre of the icon box. */
+static void
+draw_wifi_icon(cairo_t *cr, double cx, double cy, double sz)
+{
+    double dot_y = cy + sz * (3.5 / 16.0);
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, dot_y, sz * (1.6 / 16.0), 0, 2 * M_PI);
+    cairo_fill(cr);
+    for (int k = 0; k < 3; k++) {
+        cairo_new_path(cr);
+        cairo_arc(cr, cx, dot_y, sz * ((3.2 + k * 2.7) / 16.0),
+                  205 * M_PI / 180.0, 335 * M_PI / 180.0);
+        cairo_stroke(cr);
+    }
+}
+
+/* Radio glyphs for the bottom row of the quick-actions card, drawn in the
+ * 14px icon box the action buttons use, in the same stroked round-cap
+ * design as the bar icons. The caller sets the source colour, line
+ * width and caps; these only lay down paths. */
+static void
+draw_radio_glyph(cairo_t *cr, int radio, double cx, double cy, double sz)
+{
+    if (radio == RADIO_WIFI) {
+        draw_wifi_icon(cr, cx, cy, sz);
+    } else if (radio == RADIO_BLUETOOTH) {
+        double h = sz * 0.92;
+        double hw = sz * 0.30;
+        double top = cy - h / 2.0;
+        double bot = cy + h / 2.0;
+        cairo_new_path(cr);
+        cairo_move_to(cr, cx, top);
+        cairo_line_to(cr, cx, bot);
+        cairo_move_to(cr, cx, top);
+        cairo_line_to(cr, cx + hw, top + h * 0.25);
+        cairo_line_to(cr, cx - hw, top + h * 0.50);
+        cairo_line_to(cr, cx, bot);
+        cairo_move_to(cr, cx, bot);
+        cairo_line_to(cr, cx + hw, bot - h * 0.25);
+        cairo_line_to(cr, cx - hw, top + h * 0.50);
+        cairo_line_to(cr, cx, top);
+        cairo_stroke(cr);
+    } else {
+        /* Airplane, top view, nose up. Stroked outline like the bar's
+         * other network glyphs: fuselage, swept wings and tail fins
+         * in one polygon. */
+        static const double pts[][2] = {
+            { 0.00, -0.50 }, { 0.10, -0.12 }, { 0.48, 0.18 },
+            { 0.48, 0.32 }, { 0.11, 0.16 }, { 0.11, 0.38 },
+            { 0.04, 0.50 }, { -0.04, 0.50 }, { -0.11, 0.38 },
+            { -0.11, 0.16 }, { -0.48, 0.32 }, { -0.48, 0.18 },
+            { -0.10, -0.12 },
+        };
+        cairo_new_path(cr);
+        for (size_t i = 0; i < sizeof(pts) / sizeof(pts[0]); i++) {
+            double x = cx + pts[i][0] * sz;
+            double y = cy + pts[i][1] * sz;
+            if (i == 0)
+                cairo_move_to(cr, x, y);
+            else
+                cairo_line_to(cr, x, y);
+        }
+        cairo_close_path(cr);
+        cairo_stroke(cr);
+    }
+}
+
+/* Wi-Fi / Bluetooth / Airplane row at the bottom of the quick-actions
+ * card. At rest a radio that is on fills the button with the wallpaper
+ * accent (white icon and label on top); off rests like the action
+ * buttons above. Hover turns every off button in the card (Speedtest /
+ * Wallpaper / Screenshot included) to the MENU_HOVER_HEX fill with the
+ * 0.20 border and full-alpha icon/label -- the dummy airplane button
+ * included, visually only, since its click still does nothing. A lit
+ * radio keeps its accent under hover instead, lightened toward white
+ * so the hover still reads: the accent must not go away. An unknown
+ * radio (no NetworkManager / adapter seen yet) rests dimmed until its
+ * first state read lands. */
+static void
+notif_radio_row_draw(cairo_t *cr)
+{
+    static const char *labels[RADIO_COUNT] = { "Wi-Fi", "Bluetooth", "Airplane" };
+    double card_x = g_npop.rows_x;
+    double card_w = g_npop.rows_w;
+    double gap = 8.0;
+    double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
+    double by = notif_radio_row_y();
+
+    for (int i = 0; i < RADIO_COUNT; i++) {
+        double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
+        int airplane = i == RADIO_AIRPLANE;
+        int known = !airplane &&
+            (i == RADIO_WIFI ? g_radio.wifi_known : g_radio.bt_known);
+        int on = known && (i == RADIO_WIFI ? g_radio.wifi_on : g_radio.bt_on);
+        int hover = g_npop.hover_radio == i;
+
+        cairo_new_path(cr);
+        if (on && hover) {
+            /* Keep the accent under hover, lightened toward white so
+             * the hover still reads on a lit button. */
+            double ar = HEX_R(g_theme.accent) + (1.0 - HEX_R(g_theme.accent)) * 0.18;
+            double ag = HEX_G(g_theme.accent) + (1.0 - HEX_G(g_theme.accent)) * 0.18;
+            double ab = HEX_B(g_theme.accent) + (1.0 - HEX_B(g_theme.accent)) * 0.18;
+            cairo_set_source_rgba(cr, ar, ag, ab, 1.0);
+        } else if (on) {
+            cairo_set_source_rgba(cr, COLOR(g_theme.accent), 0.92);
+        } else if (hover) {
+            /* The shared card hover (see the action buttons above). */
+            cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX), MENU_HOVER_A);
+        } else {
+            cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
+        }
+        rounded_rect(cr, bx, by, btn_w, NOTIF_RADIO_H, 6);
+        cairo_fill(cr);
+        cairo_new_path(cr);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX),
+                              hover || on ? 0.20 : 0.10);
+        cairo_set_line_width(cr, 1.0);
+        rounded_rect(cr, bx, by, btn_w, NOTIF_RADIO_H, 6);
+        cairo_stroke(cr);
+
+        double ix = bx + 10;
+        double ia = on || hover ? 1.0 : (known ? 0.75 : 0.35);
+        double ta = on || hover ? 1.0 : (known ? 0.85 : 0.40);
+        if (airplane && !hover)
+            ia = ta = 0.35;
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), ia);
+        cairo_set_line_width(cr, WS_ICON_LW);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        draw_radio_glyph(cr, i, ix + WS_WP_ICON / 2.0, by + NOTIF_RADIO_H / 2.0,
+                         WS_WP_ICON);
+        sys_draw_text(cr, ix + WS_WP_ICON + 7, by, btn_w - (WS_WP_ICON + 20),
+                      NOTIF_RADIO_H, labels[i], SYS_FONT_SMALL,
+                      COLOR(FG_HEX), ta, PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+    }
 }
 
 /* Close "x" affordance used by both the preview cards and the compact rows. */
@@ -15646,6 +16868,9 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                               COLOR(FG_HEX), hover ? 1.0 : 0.85,
                               PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
             }
+
+            /* Wi-Fi / Bluetooth / Airplane row at the bottom of the card. */
+            notif_radio_row_draw(cr);
         }
 
         int can_clear = g_n_notifs > 0;
@@ -15971,14 +17196,7 @@ bar_draw(struct bar *b)
         cairo_set_line_width(cr, 1.8);
 
         if (g_box.net_status == NET_WIFI) {
-            cairo_arc(cr, ncx, ncy + 3.5, 1.6, 0, 2 * M_PI);
-            cairo_fill(cr);
-            for (int k = 0; k < 3; k++) {
-                double r = 3.2 + k * 2.7;
-                cairo_arc(cr, ncx, ncy + 3.5, r,
-                          205 * M_PI / 180.0, 335 * M_PI / 180.0);
-                cairo_stroke(cr);
-            }
+            draw_wifi_icon(cr, ncx, ncy, nsz);
         } else if (g_box.net_status == NET_ETHERNET) {
             double jw = 10, jh = 7;
             cairo_rectangle(cr, ncx - jw / 2.0, ncy - 4.5, jw, jh);
@@ -16205,11 +17423,13 @@ static const struct wl_callback_listener frame_listener = {
     .done = bar_frame_done,
 };
 
-/* Keep the bar's frame callbacks coming while an animation is running on one
- * of the other surfaces. The bar contents are usually unchanged, so damage a
- * single pixel instead of repainting and re-uploading the whole bar buffer.
- * The compositor still presents the (identical) bar and fires the callback,
- * which is what anim_tick_all() runs from. */
+/* Fallback frame clock for animations: commit a one-pixel damage (no
+ * repaint) so the compositor presents the otherwise-stationary bar and
+ * fires a frame callback for anim_tick_all() to run from. Only used
+ * when no flyout/menu/keyboard surface already has a frame callback
+ * in flight -- those surfaces tick all animations from their own
+ * callbacks, and duplicating that with a bar commit every vsync is
+ * wasted work (see the gate in main_loop). */
 static void
 bar_anim_frame(struct bar *b)
 {
@@ -16304,7 +17524,7 @@ menu_surface_size_alloc(struct bar *b, int width, int height)
     if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
     SURFACE_CLEAR(b->menu_cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_init(&b->menu_pool, buf_size) < 0) {
+    if (shm_pool_ensure(&b->menu_pool, buf_size) < 0) {
         b->menu_surf_configured = 0;
         b->menu_needs_render = 0;
         return;
@@ -16417,7 +17637,9 @@ menu_surface_free(struct bar *b)
     b->menu_frame_pending = 0;
     SURFACE_CLEAR(b->menu_cairo);
     if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
-    shm_pool_cleanup(&b->menu_pool);
+    /* Keep the shm mapping resident for the next open (same-size
+     * reuse in menu_surface_size_alloc); only the wl_buffer goes. */
+    shm_pool_release_buffer(&b->menu_pool);
     b->menu_surf_configured = 0;
     b->menu_needs_render = 0;
 }
@@ -16428,6 +17650,7 @@ menu_surface_render(struct bar *b)
     if (!b->menu_surf_configured || !b->menu_cr) return;
 
     cairo_t *cr = b->menu_cr;
+    transition_capture_pending(&g_menu_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
@@ -16595,6 +17818,18 @@ static const struct wl_callback_listener fly_frame_listener = {
     .done = fly_frame_done,
 };
 
+/* Grow a damage union by one rect. */
+static void
+fly_damage_union(double *x0, double *y0, double *x1, double *y1,
+                 double x, double y, double w, double h)
+{
+    if (w <= 0 || h <= 0) return;
+    if (x < *x0) *x0 = x;
+    if (y < *y0) *y0 = y;
+    if (x + w > *x1) *x1 = x + w;
+    if (y + h > *y1) *y1 = y + h;
+}
+
 static void
 fly_commit(struct bar *b)
 {
@@ -16657,6 +17892,68 @@ fly_commit(struct bar *b)
             partial = 1;
         }
     }
+    /* Generic panel rects: any other open panel at rest -- and its
+     * whole travel column while the strip itself eases (the panel
+     * slides from the surface bottom to its resting rect) -- bounds
+     * everything that changed, so a small panel on a surface kept
+     * tall by a predecessor (or warm-sized, see g_fly_warm_h) does
+     * not upload the full-height buffer every frame. The tooltip
+     * draws outside panel rects and the group preview animates its
+     * own geometry, so either still forces full damage above; a
+     * closing snapshot likewise has no open panel rects left and
+     * stays full-damage. Heights use the full panel h (a superset
+     * of the PPADDING-trimmed body actually drawn). */
+    if (!partial && !g_gpopup.animating && !g_bar_app_tip.shown) {
+        double surf_b = (double)b->fly_surf_height;
+        double pb;
+        if (g_gpopup.open) {
+            pb = g_fly_trans.active ? surf_b - g_gpopup.y : g_gpopup.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_gpopup.x, g_gpopup.y,
+                             g_gpopup.w, pb);
+        }
+        if (g_cpop.open) {
+            pb = g_fly_trans.active ? surf_b - g_cpop.y : g_cpop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_cpop.x, g_cpop.y,
+                             g_cpop.w, pb);
+        }
+        if (g_volpop.open) {
+            pb = g_fly_trans.active ? surf_b - g_volpop.y : g_volpop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_volpop.x, g_volpop.y,
+                             g_volpop.w, pb);
+        }
+        if (g_tm.open) {
+            pb = g_fly_trans.active ? surf_b - g_tm.y : (double)g_tm.height;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_tm.x, g_tm.y,
+                             g_tm.w, pb);
+        }
+        if (g_wspop.open) {
+            pb = g_fly_trans.active ? surf_b - g_wspop.y : g_wspop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_wspop.x, g_wspop.y,
+                             g_wspop.w, pb);
+        }
+        if (g_npop.open) {
+            pb = g_fly_trans.active ? surf_b - g_npop.y : g_npop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_npop.x, g_npop.y,
+                             g_npop.w, pb);
+        }
+        if (g_calpop.open) {
+            pb = g_fly_trans.active ? surf_b - g_calpop.y : g_calpop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_calpop.x, g_calpop.y,
+                             g_calpop.w, pb);
+        }
+        if (g_wlp.open) {
+            pb = g_fly_trans.active ? surf_b - g_wlp.y : g_wlp.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_wlp.x, g_wlp.y,
+                             g_wlp.w, pb);
+        }
+        if (g_wxpop.open) {
+            pb = g_fly_trans.active ? surf_b - g_wxpop.y : g_wxpop.h;
+            fly_damage_union(&x0, &y0, &x1, &y1, g_wxpop.x, g_wxpop.y,
+                             g_wxpop.w, pb);
+        }
+        if (x1 > x0 && y1 > y0)
+            partial = 1;
+    }
     if (partial) {
         x0 = fmax(0.0, floor(x0) - 2.0);
         y0 = fmax(0.0, floor(y0) - 2.0);
@@ -16693,7 +17990,7 @@ flyout_surface_size_alloc(struct bar *b, int width, int height)
     if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
     SURFACE_CLEAR(b->fly_cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_init(&b->fly_pool, buf_size) < 0) {
+    if (shm_pool_ensure(&b->fly_pool, buf_size) < 0) {
         b->fly_surf_configured = 0;
         b->fly_needs_render = 0;
         return;
@@ -16710,7 +18007,9 @@ flyout_surface_free(struct bar *b)
     b->fly_frame_pending = 0;
     SURFACE_CLEAR(b->fly_cairo);
     if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
-    shm_pool_cleanup(&b->fly_pool);
+    /* Keep the shm mapping resident for the next open (same-size
+     * reuse in flyout_surface_size_alloc); only the wl_buffer goes. */
+    shm_pool_release_buffer(&b->fly_pool);
     b->fly_surf_configured = 0;
     b->fly_needs_render = 0;
     b->fly_surf_width = 0;
@@ -16825,6 +18124,7 @@ flyout_surface_render(struct bar *b)
     if (!b->fly_surf_configured || !b->fly_cr) return;
 
     cairo_t *cr = b->fly_cr;
+    transition_capture_pending(&g_fly_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
@@ -16923,7 +18223,7 @@ flyout_surface_destroy(struct bar *b)
             g_thread_join(g_wlp.loader);
             g_wlp.loader = NULL;
         }
-        wlp_free_thumbs();
+        /* Thumbnails stay resident (see wlp_finish_close). */
     }
     if (b->fly_popup) {
         xdg_popup_destroy(b->fly_popup);
@@ -17016,7 +18316,7 @@ osk_surface_size_alloc(struct bar *b, int width, int height)
     if (b->osk_cr) { cairo_destroy(b->osk_cr); b->osk_cr = NULL; }
     SURFACE_CLEAR(b->osk_cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_init(&b->osk_pool, buf_size) < 0) {
+    if (shm_pool_ensure(&b->osk_pool, buf_size) < 0) {
         b->osk_surf_configured = 0;
         b->osk_needs_render = 0;
         return;
@@ -17034,7 +18334,9 @@ osk_surface_free(struct bar *b)
     b->osk_frame_pending = 0;
     SURFACE_CLEAR(b->osk_cairo);
     if (b->osk_cr) { cairo_destroy(b->osk_cr); b->osk_cr = NULL; }
-    shm_pool_cleanup(&b->osk_pool);
+    /* Keep the shm mapping resident for the next open (same-size
+     * reuse in osk_surface_size_alloc); only the wl_buffer goes. */
+    shm_pool_release_buffer(&b->osk_pool);
     b->osk_surf_configured = 0;
     b->osk_needs_render = 0;
     b->osk_surf_width = 0;
@@ -17108,6 +18410,7 @@ osk_surface_render(struct bar *b)
     if (!b->osk_surf_configured || !b->osk_cr) return;
 
     cairo_t *cr = b->osk_cr;
+    transition_capture_pending(&g_osk_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
     cairo_paint(cr);
@@ -17387,6 +18690,16 @@ flyout_update_size(struct bar *b)
     int h = flyout_other_height();
     if (h > 0)
         g_fly_panel_h = h;
+    if (h > g_fly_warm_h)
+        g_fly_warm_h = h;
+    int create_h = g_fly_warm_h;
+    {
+        double full_h = bar_screen_height() - BAR_HEIGHT;
+        if (create_h > full_h)
+            create_h = (int)full_h;
+        if (create_h < h)
+            create_h = h;
+    }
 
     if (b->fly_surface)
         b->fly_needs_render = 1;
@@ -17471,7 +18784,7 @@ flyout_update_size(struct bar *b)
     }
 
     if (!b->fly_popup) {
-        flyout_surface_create(b, b->width, h);
+        flyout_surface_create(b, b->width, create_h);
         /* The pointer has not moved since the click that opened this popup, so
          * its coordinates are still the anchor icon's -- on the bar, not on
          * the strip. Mark it stale so popup_coords_safe() drops the first
@@ -17489,7 +18802,7 @@ flyout_update_size(struct bar *b)
         int need_grab = !tip_only;
         if (need_grab != b->fly_grabbed) {
             flyout_surface_destroy(b);
-            flyout_surface_create(b, b->width, h);
+            flyout_surface_create(b, b->width, create_h);
             g_box.resize_at_ms = now_ms();
             return;
         }
@@ -17503,7 +18816,7 @@ flyout_update_size(struct bar *b)
      * at the surface's current height. */
     if (flyout_needs_recreate(b, h)) {
         flyout_surface_destroy(b);
-        flyout_surface_create(b, b->width, h);
+        flyout_surface_create(b, b->width, create_h);
         g_box.resize_at_ms = now_ms();
         return;
     }
@@ -17762,10 +19075,12 @@ close_sibling_popups_keep_osk(void)
     volpop_close();
     tray_menu_close();
     wspop_close();
-    /* Close immediately (no slide animation) so a popup opened in the same
-     * action doesn't coexist with a still-closing full-height notification
-     * sheet, which would otherwise keep the shared flyout strip at full height. */
-    notifpop_close_now();
+    /* Let the sheet slide out alongside the popup taking over: the surface
+     * stays at full height underneath both (panels bottom-anchor inside it
+     * and it is never resized in place), so coexistence is harmless now.
+     * Actions that hand focus to another app still use notifpop_close_now()
+     * directly, since they must drop the grab first. */
+    notifpop_close();
     calpop_close();
     wxpop_close();
     wlp_close();
@@ -19257,7 +20572,8 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         }
     }
 
-    if (popup_coords_safe(time) && g_npop.open && on_flyout_surface()) {
+    if (popup_coords_safe(time) && g_npop.open && !g_npop.closing &&
+        on_flyout_surface()) {
         if (button == BTN_LEFT) {
             if (notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y)) {
                 blue_toggle();
@@ -19267,6 +20583,16 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             if (blue_slider_hit_test(g_pointer.x, g_pointer.y)) {
                 g_nl.dragging = 1;
                 blue_set_from_x(g_pointer.x);
+                return;
+            }
+            int radio = notifpop_radio_hit_test(g_pointer.x, g_pointer.y);
+            if (radio >= 0) {
+                if (radio == RADIO_WIFI)
+                    radio_wifi_toggle();
+                else if (radio == RADIO_BLUETOOTH)
+                    radio_bt_toggle();
+                /* Airplane mode is a dummy button for now: no backend. */
+                render_request();
                 return;
             }
             int act = notifpop_action_hit_test(g_pointer.x, g_pointer.y);
@@ -19284,6 +20610,20 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             }
             if (notifpop_clear_hit_test(g_pointer.x, g_pointer.y)) {
                 notif_clear_all();
+                return;
+            }
+        }
+        if (button == BTN_RIGHT) {
+            /* Right-clicking a radio button goes straight to that radio's
+             * tab in jtnetworks. The airplane button is a dummy for now,
+             * so it has nowhere to go. Drop the panel (and its grab)
+             * first, like the Speedtest action, so the compositor does
+             * not hand focus back to the window behind the panel. */
+            int radio = notifpop_radio_hit_test(g_pointer.x, g_pointer.y);
+            if (radio == RADIO_WIFI || radio == RADIO_BLUETOOTH) {
+                int bluetooth = radio == RADIO_BLUETOOTH;
+                notifpop_close_now();
+                launch_or_focus_jtnetworks_tab(bluetooth);
                 return;
             }
         }
@@ -20059,6 +21399,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
     /* Wheel over the night light slider adjusts it instead of scrolling the
      * notification list underneath. */
     int over_blue = on_fly && popup_coords_safe(t) && g_npop.open &&
+                    !g_npop.closing &&
                     blue_slider_hit_test(g_pointer.x, g_pointer.y);
     if (over_blue) {
         blue_scroll(delta > 0 ? -5 : 5);
@@ -20066,6 +21407,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
     }
 
     int over_notif = on_fly && popup_coords_safe(t) && g_npop.open &&
+                     !g_npop.closing &&
                      notifpop_hit_test(g_pointer.x, g_pointer.y);
     if (over_notif) {
         notifpop_scroll(delta < 0 ? -30.0 : 30.0);
@@ -20824,7 +22166,15 @@ cleanup(void)
     g_bar.configured = 0;
     fs_teardown();
     shot_end();
-    wlp_close();            /* join loader thread and release thumbnails */
+    wlp_close();
+    /* Thumbnails are resident for the session now, so the loader may
+     * still be running (or finished with staged pixbufs unconsumed):
+     * join it, then release the cache for real at shutdown. */
+    if (g_wlp.loader) {
+        g_thread_join(g_wlp.loader);
+        g_wlp.loader = NULL;
+    }
+    wlp_free_thumbs();
     transition_cancel(&g_fly_trans);
     transition_cancel(&g_menu_trans);
     transition_cancel(&g_osk_trans);
@@ -21158,6 +22508,7 @@ state_init(void)
     g_pointer.hover_ctx_idx = -1;
     g_pointer.hover_pinned_idx = -1;
     g_pointer.hover_taskbar_idx = -1;
+    g_npop.hover_radio = -1;
 }
 
 static void
@@ -21173,6 +22524,19 @@ services_init(void)
     pw_connect();
     tray_init();
     sys_init();
+    /* After tray_init(), so the system-bus radio calls land on the main
+     * context that the main loop actually iterates. */
+    radio_init();
+    /* Preload the wallpaper browser's list and thumbnails in the
+     * background and keep them resident, so opening the picker never
+     * has to scan or decode on the spot. */
+    wlp_preload();
+    /* Shape every restored notification's text now (tray_init loaded
+     * the store), so the panel opens on already-shaped layouts. */
+    notif_layouts_warm_all();
+    /* Shape every app's menu-row label now (icons were already loaded
+     * above), so the menu opens on already-shaped layouts too. */
+    menu_name_layouts_warm_all();
     /* After tray_init(), so the SoupSession lands on the main context that the
      * main loop actually iterates. */
     wx_maybe_refresh();
@@ -21340,10 +22704,17 @@ main_loop(void)
             osk_surface_render(&g_bar);
             g_bar.osk_needs_render = 0;
         }
-        /* An animation on a flyout/menu/keyboard still needs the bar's frame
-         * callback to advance. Commit a one-pixel damage without touching the
-         * bar's pixels so the clock keeps running cheaply. */
-        if (g_bar.anim_clock && g_bar.configured && !g_bar.frame_pending) {
+        /* Fallback frame clock: animations are ticked by every surface's
+         * own frame callback, so while a flyout/menu/keyboard surface has
+         * a callback in flight it drives the clock itself and the bar
+         * must not commit a second time per vsync just to duplicate it.
+         * Only when no popup surface has a callback pending (suppressed
+         * tail frames, lingering anims with no surface up) does the
+         * stationary bar commit a one-pixel damage to keep callbacks
+         * coming -- its pixels are unchanged and not repainted. */
+        if (g_bar.anim_clock && g_bar.configured && !g_bar.frame_pending &&
+            !g_bar.fly_frame_pending && !g_bar.menu_frame_pending &&
+            !g_bar.osk_frame_pending) {
             bar_anim_frame(&g_bar);
             g_bar.anim_clock = 0;
         }
@@ -21387,6 +22758,10 @@ teardown(void)
      * that is about to be torn down (hover tips creating surfaces, OSK
      * repeat sending keys, DnD activating, fs-hide demoting). */
     rainbow_set(0);
+    anim_watchdog_stop();
+    /* Cancel the radio calls and drop their subscriptions before the
+     * GLib context is drained below / popped by tray_shutdown(). */
+    radio_shutdown();
     fs_hide_cancel();
     dnd_timer_cancel();
     osk_key_release();
