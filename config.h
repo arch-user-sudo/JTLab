@@ -48,22 +48,8 @@
 #define MENU_ROW_HEIGHT 32
 #define MENU_ROW_ICON   24
 #define MENU_PADDING    8
-/* Padding around a panel: the gap to the left and right screen edges (via
- * popup_place_x()) and the gap to the bottom, above the bar (baked into each
- * panel's height). One knob for all three, and it covers the launcher and the
- * context menu too.
- *
- * No top padding yet: the bar only ever spawns at the bottom, so a panel can
- * never reach the screen's top edge. When the bar can spawn up there, the
- * panels' y and the strip height in bar_y_offset() are where that goes. */
-#define PPADDING 0
-/* Launcher's inset from the left screen edge. Follows PPADDING so the launcher
- * and the flyout panels share one padding value. */
-#define MENU_MARGIN_L   PPADDING
-
-/* Corner radius of every panel: the nine flyouts, the launcher and the context
- * menu. Was split across two constants before. */
-#define PRADIUS     0
+/* Panels sit flush against the screen edges and the bar (no outer padding
+ * or corner radius), so popup_place_x() clamps with a 0 edge. */
 
 /* Menu scrolling: how many rows fit is derived from the popup height at
  * runtime, so the list just shows whatever fits and scrolls to the bottom. */
@@ -86,12 +72,11 @@
  * This is the built-in default; at runtime JTLab reads the photo (and its
  * zoom) from ~/.config/jt/profile.config, written by the Profile tab in
  * jtsettings. Any format GdkPixbuf understands works (PNG, JPEG, WebP...);
- * SVG falls back to librsvg. Leave the config value empty -- or point it at
+ * SVG goes through GdkPixbuf's loader. Leave the config value empty -- or point it at
  * a missing file -- to get the drawn default avatar. */
 #define PROFILE_PHOTO       ""
 #define PROFILE_PHOTO_SIZE  26
-#define MENU_SHADOW_W   0
-#define MENU_SHADOW_A   0.0
+/* Panels cast no shadow (the context menu keeps its own CTX_SHADOW_*). */
 #define MENU_FG_HEX     0xFFFFFF
 #define MENU_HOVER_HEX  0x404040
 #define MENU_HOVER_A    1.0
@@ -102,20 +87,15 @@
  * directly, the dividers use a fraction of it (x0.2 / x0.4), so the hierarchy
  * between them survives instead of collapsing to one flat value. At 1.0 this
  * reproduces the old per-site literals exactly. Was split across
- * MENU_BORDER_HEX / _A / _W. */
+ * MENU_BORDER_HEX / _A / _W. The border stroke is a hairline. */
 #define PBCOLOR  0x404040
-#define PBWIDTH  0
 #define PBALPHA  1.0
 
-/* System column (third column right of the app list): mini music player
- * (album-art thumbnail + track info + transport controls) and RAM/CPU/GPU
- * usage readouts. The app-list scrollbar doubles as the divider between the
- * app column and this column. */
+/* Middle column of the launcher (right of the app list): the mid-pinned
+ * app grid. The app-list scrollbar doubles as the divider between the app
+ * column and this column. */
 #define MENU_MID_GAP    540
-#define SYS_COL_W       0
-#define SYS_PAD         16
 #define SYS_THUMB       56
-#define SYS_STAT_H      28
 #define SYS_CTRL_BTN    26
 #define SYS_FONT_SIZE   12.0
 #define SYS_FONT_SMALL  11.0
@@ -164,11 +144,9 @@
 #define TRAY_EDGE_PAD   10
 #define TRAY_ICON_MAX   14
 
-/* Right-side status pill (tray / audio / net / clock / bell) */
+/* Inset of the right-side cluster (tray / audio / net / clock / bell) from
+ * the adjacent items; wx_x() anchors the weather item off it. */
 #define PILL_PAD_X      8
-#define PILL_PAD_Y      4
-#define PILL_HEX        0x0F1011
-#define PILL_A          0.0  /*Turn up to enable*/
 
 /* Weather: current conditions, drawn *outside* the status pill on its left
  * (a glyph plus the temperature). Clicking it opens the forecast popup.
@@ -221,7 +199,6 @@
 /* Show desktop: narrow button at the far left screen edge (Windows 10 style).
  * Clicking it runs ToggleShowDesktop through jtlabwcctl/jtlabwc control. */
 #define SHOW_DESKTOP_W   8
-#define SHOW_DESKTOP_GAP 6
 
 /* On-screen keyboard toggle, immediately right of the tiling icon. It sits
  * inside the status pill with the workspace/tiling icons, so
@@ -233,8 +210,7 @@
 #define OSK_RIGHT_GAP   10
 
 /* On-screen keyboard panel. The strip is sized from these: five rows of keys
- * with even padding and gaps, plus PPADDING below the panel like every other
- * flyout. */
+ * with even padding and gaps, flush below the panel like every other flyout. */
 #define OSK_WIDTH       860
 #define OSK_PAD         10
 #define OSK_KEY_H       40
@@ -247,17 +223,14 @@
 #define OSK_PRESS_HEX   0x9A9A9A
 #define OSK_PRESS_A     1.0
 /* Key repeat while a key is held: wait OSK_REPEAT_DELAY_MS before the first
- * repeat, then send the key at OSK_REPEAT_RATE_HZ. Modifier toggles never
- * repeat. */
+ * repeat, then repeat every OSK_REPEAT_MS. Modifier toggles never repeat. */
 #define OSK_REPEAT_DELAY_MS  220
-#define OSK_REPEAT_RATE_HZ   50
-#define OSK_REPEAT_MS        (1000 / OSK_REPEAT_RATE_HZ)
+#define OSK_REPEAT_MS        (1000 / 50)
 
 /* Workspace popup (wallpaper button + horizontal row of numbered buttons) */
 #define WS_BTN_SIZE     26
 #define WS_BTN_GAP      6
 #define WS_BTN_R        6
-#define WS_WP_BTN_H     30
 #define WS_WP_BTN_R     6
 #define WS_WP_ICON      14
 
@@ -279,12 +252,7 @@
  * grouped into rows by the ws_act_row[] table in jtlab.c: those sharing a row
  * sit side by side and split the popup's inner width evenly, and a button alone
  * in its row spans the full width. The popup is sized by the row holding the
- * most buttons, so WS_ACT_LABEL_W only has to fit the widest label within a
- * half-width button -- "Screenshot" measures ~72px at FONT_SIZE ("Speedtest"
- * is ~63px), with headroom so text never wraps inside the fixed-height row. */
-#define WS_ACT_BTN_GAP  8
-#define WS_ACT_PAD      10
-#define WS_ACT_LABEL_W  80
+ * most buttons, with headroom so text never wraps inside the fixed-height row. */
 
 /* Night light (blue light filter) block at the top of the notification panel's
  * quick-actions card.
@@ -294,18 +262,14 @@
  * to a color temperature from BLUE_TEMP_OFF (no filter, 6500K) down to
  * BLUE_TEMP_MIN (max filter), applied natively to every output through the
  * wlr-gamma-control protocol. */
-#define BLUE_HEADER_H     (WS_WP_BTN_H)
+#define BLUE_HEADER_H     30
 #define BLUE_SLIDER_TOP   8
-#define BLUE_SLIDER_BOT   12
-#define BLUE_BOX_H        (BLUE_HEADER_H + BLUE_SLIDER_TOP + BLUE_SLIDER_H + BLUE_SLIDER_BOT)
+#define BLUE_BOX_H        (BLUE_HEADER_H + BLUE_SLIDER_TOP + BLUE_SLIDER_H + 12)
 #define BLUE_SLIDER_H     4
 #define BLUE_KNOB_R       5
 #define BLUE_TOGGLE_W     34
 #define BLUE_TOGGLE_H     18
 #define BLUE_TOGGLE_RPAD  8
-/* Retained for compatibility. The night-light accent now follows the
- * wallpaper; ACCENT_HEX is the fallback. */
-#define BLUE_ACCENT_HEX   ACCENT_HEX
 #define BLUE_TEMP_OFF     6500
 #define BLUE_TEMP_MIN     2500
 
@@ -344,18 +308,11 @@
 #define VOL_SLIDER_FILL_A   1.0
 #define VOL_KNOB_R      5
 
-/* Group popup (click on a taskbar app with multiple windows) */
-#define GROUP_POPUP_W   260
-
 /* Notification popup (bell click). Runs from the bar up to the top of the
  * screen; the notification list fills the space between the header and the
- * bottom cards, scrolling internally when it overflows. NOTIF_VISIBLE_ROWS is
- * still the shared popup body height used by the other panels. */
+ * bottom cards, scrolling internally when it overflows. */
 #define NOTIF_POPUP_WIDTH   380
-#define NOTIF_VISIBLE_ROWS  4
-#define NOTIF_LIST_BOTTOM_PAD (MENU_PADDING - NOTIF_BOX_GAP / 2)
 #define NOTIF_HEADER_H      40
-#define NOTIF_NOWPLAY_H     86
 #define NOTIF_ROW_H         62
 #define NOTIF_TRASH_ICON    13
 #define NOTIF_CLEAR_PAD_X   10
@@ -370,6 +327,6 @@
 #define NOTIF_LINE_SPACING  4
 
 /* Shared popup body height (all popups match the notification popup) */
-#define POPUP_BODY_H (NOTIF_HEADER_H + 1 + 4 + NOTIF_VISIBLE_ROWS * NOTIF_ROW_H + NOTIF_LIST_BOTTOM_PAD)
+#define POPUP_BODY_H (NOTIF_HEADER_H + 1 + 4 + 4 * NOTIF_ROW_H + (MENU_PADDING - NOTIF_BOX_GAP / 2))
 
 #endif /* CONFIG_H */

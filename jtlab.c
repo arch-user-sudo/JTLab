@@ -28,7 +28,6 @@
 
 #include <cairo/cairo.h>
 #include <pango/pangocairo.h>
-#include <librsvg/rsvg.h>
 #include <gio/gio.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <libsoup/soup.h>
@@ -48,10 +47,10 @@
 #include "ext-workspace-v1-client-protocol.h"
 #include "wlr-gamma-control-unstable-v1-client-protocol.h"
 #include "wlr-screencopy-unstable-v1-client-protocol.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "ext-foreign-toplevel-list-v1-client-protocol.h"
 #include "ext-image-capture-source-v1-client-protocol.h"
 #include "ext-image-copy-capture-v1-client-protocol.h"
-#include "virtual-keyboard-unstable-v1-client-protocol.h"
 
 static struct {
     struct wl_display *display;
@@ -69,11 +68,11 @@ static struct {
     struct ext_workspace_manager_v1 *ext_ws_mgr;
     struct zwlr_gamma_control_manager_v1 *gamma_mgr;
     struct zwlr_screencopy_manager_v1 *screencopy_mgr;
+    struct zwp_virtual_keyboard_manager_v1 *vk_mgr;
+    struct zwp_virtual_keyboard_v1 *vk;
     struct ext_image_copy_capture_manager_v1 *ext_capture_mgr;
     struct ext_foreign_toplevel_image_capture_source_manager_v1 *ext_toplevel_capture_mgr;
     struct ext_foreign_toplevel_list_v1 *ext_toplevel_list;
-    struct zwp_virtual_keyboard_manager_v1 *vk_mgr;
-    struct zwp_virtual_keyboard_v1 *vk;
     uint32_t vk_mod_shift, vk_mod_ctrl, vk_mod_alt, vk_mod_super;
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -82,10 +81,10 @@ static struct {
     uint32_t xdg_wm_base_name;
     uint32_t toplevel_mgr_name, ext_ws_mgr_name, gamma_mgr_name;
     uint32_t screencopy_mgr_name;
+    uint32_t vk_mgr_name;
     uint32_t ext_capture_mgr_name;
     uint32_t ext_toplevel_capture_mgr_name;
     uint32_t ext_toplevel_list_name;
-    uint32_t vk_mgr_name;
     uint32_t data_device_mgr_name;
 } g_wl = { 0 };
 
@@ -317,6 +316,28 @@ pool_cairo_init(struct shm_pool *pool, cairo_surface_t **sf, cairo_t **cr,
     cairo_scale(*cr, scale, scale);
 }
 
+struct surf_commit {
+    int ready;
+    struct wl_surface *surface;
+    struct shm_pool *pool;
+    cairo_surface_t *cairo;
+    int width, height, scale;
+    /* Optional logical damage rect. Flyouts that animate only a sub-region
+     * (the side sheet, the wallpaper picker) use this so the compositor does
+     * not upload the whole full-screen buffer every frame. */
+    int damage_valid;
+    int damage_x, damage_y, damage_w, damage_h;
+    struct wl_callback **frame_cb;
+    int *frame_pending;
+    const struct wl_callback_listener *listener;
+    void *listener_data;
+};
+
+static void surf_commit(struct surf_commit *c);
+static void surf_frame_pulse(struct wl_surface *surface, struct wl_callback **frame_cb,
+                             int *frame_pending, gint64 *since_us,
+                             const struct wl_callback_listener *listener, void *data);
+
 /* Opaque handle for an animation ticked on the compositor frame clock. */
 typedef struct anim_src AnimSrc;
 
@@ -331,6 +352,36 @@ typedef struct anim_src AnimSrc;
  * shorter panel taking over a taller surface bottom-anchors inside it
  * (bar_y_offset() is the surface height), and only a panel that does not
  * fit recreates it. No popup's height ever moves the bar's top edge. */
+/* Common lifecycle state for one xdg-popup surface parented to the bar
+ * (flyout strip, launcher menu, on-screen keyboard). The three instances
+ * share one implementation of frame callbacks, configure handling, size
+ * allocation and teardown; what genuinely differs per surface (drawing,
+ * damage policy, open/close behaviour) stays in per-surface functions and
+ * the on_* hooks below, wired up in each *_surface_create(). */
+struct popup_surface {
+    struct wl_surface *surface;
+    struct xdg_surface *xdg_surface;
+    struct xdg_popup *popup;
+    int surf_width, surf_height, surf_configured;
+    int req_width, req_height;
+    int cfg_width, cfg_height;
+    uint32_t reposition_token;
+    int dismissed;
+    int grabbed;
+    struct shm_pool pool;
+    cairo_surface_t *cairo;
+    cairo_t *cr;
+    _Atomic int needs_render;
+    struct wl_callback *frame_cb;
+    int frame_pending;
+    gint64 frame_since_us; /* when the pending callback was requested */
+    struct transition *trans;  /* open/close ease state for this surface */
+    int *full_damage;          /* set on (re)alloc, read by the commit path */
+    void (*on_xdg_configure)(struct popup_surface *ps);
+    void (*on_popup_done)(struct popup_surface *ps);
+    void (*on_free)(struct popup_surface *ps);
+};
+
 struct bar {
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer_surface;
@@ -355,25 +406,11 @@ struct bar {
     int anim_clock;         /* commit a tiny damage to keep frame callbacks coming */
     struct wl_callback *frame_cb;
     int frame_pending;
+    gint64 frame_since_us;  /* when the pending callback was requested */
     int resize_pending;
     int size_dirty;
 
-    struct wl_surface *fly_surface;
-    struct xdg_surface *fly_xdg_surface;
-    struct xdg_popup *fly_popup;
-    int fly_surf_width, fly_surf_height, fly_surf_configured;
-    int fly_req_width, fly_req_height;
-    int fly_cfg_width, fly_cfg_height;
-    uint32_t fly_reposition_token;
-    int fly_dismissed;
-    int fly_grabbed;
-    struct shm_pool fly_pool;
-    cairo_surface_t *fly_cairo;
-    cairo_t *fly_cr;
-    _Atomic int fly_needs_render;
-    struct wl_callback *fly_frame_cb;
-    int fly_frame_pending;
-    gint64 fly_frame_since_us; /* when the pending callback was requested */
+    struct popup_surface fly_ps;
 
     int menu_open;
     int menu_height;
@@ -387,36 +424,9 @@ struct bar {
     AnimSrc *mid_anim_src;
     int prev_height;
 
-    struct wl_surface *menu_surface;
-    struct xdg_surface *menu_xdg_surface;
-    struct xdg_popup *menu_popup;
-    int menu_surf_width, menu_surf_height, menu_surf_configured;
-    int menu_req_width, menu_req_height;
-    int menu_cfg_width, menu_cfg_height;
-    uint32_t menu_reposition_token;
-    int menu_dismissed;
-    struct shm_pool menu_pool;
-    cairo_surface_t *menu_cairo;
-    cairo_t *menu_cr;
-    _Atomic int menu_needs_render;
-    struct wl_callback *menu_frame_cb;
-    int menu_frame_pending;
-    gint64 menu_frame_since_us; /* when the pending callback was requested */
+    struct popup_surface menu_ps;
 
-    struct wl_surface *osk_surface;
-    struct xdg_surface *osk_xdg_surface;
-    struct xdg_popup *osk_popup;
-    int osk_surf_width, osk_surf_height, osk_surf_configured;
-    int osk_req_width, osk_req_height;
-    int osk_cfg_width, osk_cfg_height;
-    uint32_t osk_reposition_token;
-    int osk_dismissed;
-    struct shm_pool osk_pool;
-    cairo_surface_t *osk_cairo;
-    cairo_t *osk_cr;
-    _Atomic int osk_needs_render;
-    struct wl_callback *osk_frame_cb;
-    int osk_frame_pending;
+    struct popup_surface osk_ps;
 };
 
 static struct bar g_bar = { 0 };
@@ -453,9 +463,9 @@ render_request(void)
      * Setting the atomic dirty flags unconditionally is harmless -- the
      * render loop only draws a surface when it is actually open. */
     g_bar.needs_render = 1;
-    g_bar.fly_needs_render = 1;
-    g_bar.menu_needs_render = 1;
-    g_bar.osk_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
+    g_bar.menu_ps.needs_render = 1;
+    g_bar.osk_ps.needs_render = 1;
 }
 
 struct hover_delay {
@@ -474,21 +484,14 @@ struct power_menu {
 
 static struct power_menu g_pmenu = {
     .hover = -1,
-    .tip = { .target = -1, .needs_render = &g_bar.menu_needs_render },
+    .tip = { .target = -1, .needs_render = &g_bar.menu_ps.needs_render },
 };
 static struct hover_delay g_bar_app_tip = {
     .target = -1,
-    .needs_render = &g_bar.fly_needs_render,
+    .needs_render = &g_bar.fly_ps.needs_render,
 };
 
-enum { SYS_STAT_RAM, SYS_STAT_CPU, SYS_STAT_GPU, SYS_STAT_COUNT };
-
 struct sys_stats {
-    double pct[SYS_STAT_COUNT];
-    int pct_shown[SYS_STAT_COUNT];
-    long long cpu_prev_total, cpu_prev_idle;
-    int cpu_prev_valid;
-
     char player_bus[128];
     char track[160];
     char artist[160];
@@ -503,10 +506,9 @@ struct sys_stats {
     int mpris_fetch_pending;      /* a GetAll call is in flight */
     int mpris_discover_pending;   /* a ListNames call is in flight */
     int64_t last_refresh_ms;
-    int ctrl_hover;
 };
 
-static struct sys_stats g_sys = { .ctrl_hover = -1 };
+static struct sys_stats g_sys = { 0 };
 
 struct bar_item {
     double x, w;
@@ -556,6 +558,8 @@ static struct {
 
 enum { GPOPUP_LIST = 0, GPOPUP_PREVIEW = 1 };
 
+/* Live-capture state for one group-preview card slot (or one entry of
+ * the background preload cache below). */
 struct gpopup_preview {
     struct ext_image_copy_capture_session_v1 *session;
     struct ext_image_copy_capture_frame_v1 *frame;
@@ -577,6 +581,15 @@ struct gpopup_preview {
     double anim_dx;
     double anim_dx_start;
 };
+
+/* Persistent downscaled preview cache, keyed by ext-toplevel handle.
+ * Entries are captured in the background while no panel is open, so the
+ * grouped/all-windows preview can draw a thumbnail on its first animated
+ * frame instead of a blank placeholder while the compositor capture
+ * session spins up. Only the thumbnail copy is retained; the full-size
+ * capture buffer is released as soon as the copy is made. */
+static struct gpopup_preview *g_preview_cache[MAX_TOPLEVELS];
+
 
 struct group_popup {
     int open;
@@ -609,14 +622,6 @@ struct group_popup {
 #define GPOPUP_PREVIEW_GAP 8
 
 static struct group_popup g_gpopup = { 0 };
-
-/* Persistent downscaled preview cache, keyed by ext-toplevel handle.
- * Entries are captured in the background while no panel is open, so the
- * grouped/all-windows preview can draw a thumbnail on its first animated
- * frame instead of a blank placeholder while the compositor capture
- * session spins up. Only the thumbnail copy is retained; the full-size
- * capture buffer is released as soon as the copy is made. */
-static struct gpopup_preview *g_preview_cache[MAX_TOPLEVELS];
 
 struct close_popup {
     int open;
@@ -810,27 +815,40 @@ text_width_px(const char *text)
     return tw;
 }
 
+/* One-slot memoizer for text_width_px: each distinct string measured by
+ * the layout gets its own cache instance. Recomputed when the text, the
+ * bound cairo context, or the font generation changes. */
+struct text_width_cache {
+    char prev[64];
+    double w;
+    cairo_t *bound_cr;
+    unsigned gen;
+};
+
+static double
+text_width_cached(struct text_width_cache *c, const char *text)
+{
+    if (!g_bar.cr) return 0;
+    if (c->gen != g_font_gen) {
+        c->gen = g_font_gen;
+        c->bound_cr = NULL;
+        c->prev[0] = '\0';
+    }
+    if (c->bound_cr != g_bar.cr || strcmp(c->prev, text) != 0) {
+        c->w = text_width_px(text);
+        snprintf(c->prev, sizeof(c->prev), "%s", text);
+        c->bound_cr = g_bar.cr;
+    }
+    return c->w;
+}
+
 static double
 time_text_width(void)
 {
-    static char prev[24] = "";
-    static double prev_w;
-    static cairo_t *bound_cr;
-    static unsigned gen;
+    static struct text_width_cache cache;
     char buf[24];
-    if (!g_bar.cr) return 0;
     time_now(buf, sizeof(buf));
-    if (gen != g_font_gen) {
-        gen = g_font_gen;
-        bound_cr = NULL;
-        prev[0] = '\0';
-    }
-    if (bound_cr != g_bar.cr || strcmp(prev, buf) != 0) {
-        prev_w = text_width_px(buf);
-        snprintf(prev, sizeof(prev), "%s", buf);
-        bound_cr = g_bar.cr;
-    }
-    return prev_w;
+    return text_width_cached(&cache, buf);
 }
 
 /* ---------------------------------------------------------------------------
@@ -1079,24 +1097,10 @@ wx_bar_text(char *out, size_t n)
 static double
 wx_text_width(void)
 {
-    static char prev[16] = "";
-    static double prev_w;
-    static cairo_t *bound_cr;
-    static unsigned gen;
+    static struct text_width_cache cache;
     char buf[16];
-    if (!g_bar.cr) return 0;
     wx_bar_text(buf, sizeof(buf));
-    if (gen != g_font_gen) {
-        gen = g_font_gen;
-        bound_cr = NULL;
-        prev[0] = '\0';
-    }
-    if (bound_cr != g_bar.cr || strcmp(prev, buf) != 0) {
-        prev_w = text_width_px(buf);
-        snprintf(prev, sizeof(prev), "%s", buf);
-        bound_cr = g_bar.cr;
-    }
-    return prev_w;
+    return text_width_cached(&cache, buf);
 }
 
 /* Width of the condition word that follows the temperature. Cached on its own
@@ -1105,23 +1109,8 @@ wx_text_width(void)
 static double
 wx_cond_width(void)
 {
-    static char prev[32] = "";
-    static double prev_w;
-    static cairo_t *bound_cr;
-    static unsigned gen;
-    const char *s = wx_cond_label(g_wx.cond);
-    if (!g_bar.cr) return 0;
-    if (gen != g_font_gen) {
-        gen = g_font_gen;
-        bound_cr = NULL;
-        prev[0] = '\0';
-    }
-    if (bound_cr != g_bar.cr || strcmp(prev, s) != 0) {
-        prev_w = text_width_px(s);
-        snprintf(prev, sizeof(prev), "%s", s);
-        bound_cr = g_bar.cr;
-    }
-    return prev_w;
+    static struct text_width_cache cache;
+    return text_width_cached(&cache, wx_cond_label(g_wx.cond));
 }
 
 static int
@@ -1232,7 +1221,6 @@ struct audio_route {
     int device;                  /* SPA_PARAM_ROUTE_device, -1 unknown */
     int profile;                 /* SPA_PARAM_ROUTE_profile, -1 unknown */
     int available;               /* SPA_PARAM_AVAILABILITY_*, -1 unknown */
-    int channels;                /* channel count in the route's props */
 };
 
 struct audio_hwdev {
@@ -1742,7 +1730,7 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
     const uint8_t *body = (const uint8_t *)&obj->body + sizeof(struct spa_pod_object_body);
     uint32_t body_size = (uint32_t)(param->size - sizeof(struct spa_pod_object_body));
 
-    int r_index = -1, r_direction = -1, r_device = -1, r_profile = -1, r_channels = 0;
+    int r_index = -1, r_direction = -1, r_device = -1, r_profile = -1;
     int r_available = -1;
 
     uint32_t off = 0;
@@ -1770,42 +1758,6 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
                 else if (prop->key == SPA_PARAM_ROUTE_available) r_available = v;
                 else r_profile = v;
             }
-        } else if (prop->key == SPA_PARAM_ROUTE_props &&
-                   prop->value.type == SPA_TYPE_Object) {
-            /* Nested Props object: only the channel count is wanted. */
-            const void *vraw = &prop->value;
-            const struct spa_pod_object *pobj = vraw;
-            if (pobj->body.type == SPA_TYPE_OBJECT_Props &&
-                value_size > sizeof(struct spa_pod_object_body)) {
-                const uint8_t *pbody = (const uint8_t *)&pobj->body +
-                    sizeof(struct spa_pod_object_body);
-                uint32_t pbody_size =
-                    (uint32_t)(value_size - sizeof(struct spa_pod_object_body));
-                uint32_t poff = 0;
-                while (poff + 8 <= pbody_size) {
-                    const void *praw = pbody + poff;
-                    const struct spa_pod_prop *pprop = praw;
-                    uint32_t psize = SPA_POD_PROP_SIZE(pprop);
-                    if (psize == 0 || psize > pbody_size - poff) break;
-                    uint32_t ppadded = (uint32_t)SPA_ROUND_UP_N(psize, 8);
-                    if (ppadded > pbody_size - poff) break;
-                    uint32_t pvalue_size = SPA_POD_BODY_SIZE(&pprop->value);
-                    if (pvalue_size <= psize &&
-                        pprop->key == SPA_PROP_channelVolumes &&
-                        pprop->value.type == SPA_TYPE_Array &&
-                        pvalue_size >= sizeof(struct spa_pod_array_body)) {
-                        const struct spa_pod_array_body *arr =
-                            (const struct spa_pod_array_body *)SPA_POD_BODY(&pprop->value);
-                        if (arr->child.size == sizeof(float)) {
-                            uint32_t data_size =
-                                pvalue_size - (uint32_t)sizeof(*arr);
-                            int avail = (int)(data_size / sizeof(float));
-                            r_channels = avail > 64 ? 64 : avail;
-                        }
-                    }
-                    poff += ppadded;
-                }
-            }
         }
         off += padded;
     }
@@ -1827,13 +1779,11 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
         r->device = -1;
         r->profile = -1;
         r->available = -1;
-        r->channels = 0;
     }
     if (r_direction >= 0) r->direction = r_direction;
     if (r_device >= 0) r->device = r_device;
     if (r_profile >= 0) r->profile = r_profile;
     if (r_available >= 0) r->available = r_available;
-    if (r_channels > 0) r->channels = r_channels;
     render_request();
 }
 
@@ -2395,7 +2345,6 @@ static void ctx_close(void);
 static int menu_hit_test(double px, double py);
 static int pinned_running(int pinned_idx);
 static void sys_tick(void);
-static int sys_column_height(void);
 static double menu_vert_pad(void);
 
 static void
@@ -2518,27 +2467,18 @@ app_compare(const void *a, const void *b)
                       ((const struct app_entry *)b)->name);
 }
 
+static cairo_surface_t *surface_from_pixbuf(GdkPixbuf *pb);
+
+/* SVG icon loader via GdkPixbuf (its SVG loader handles scaling to the
+ * requested size), so no separate librsvg dependency is needed. */
 static cairo_surface_t *
 icon_load_svg(const char *path, int target_size)
 {
-    GError *err = NULL;
-    RsvgHandle *handle = rsvg_handle_new_from_file(path, &err);
-    if (!handle) { g_error_free(err); return NULL; }
-
-    cairo_surface_t *sf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
-                                                     target_size, target_size);
-    if (cairo_surface_status(sf) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(sf);
-        g_object_unref(handle);
-        return NULL;
-    }
-    cairo_t *cr = cairo_create(sf);
-    rsvg_handle_render_document(handle, cr,
-        &(RsvgRectangle){0, 0, target_size, target_size},
-        &err);
-    cairo_destroy(cr);
-    g_object_unref(handle);
-    if (err) { g_error_free(err); cairo_surface_destroy(sf); return NULL; }
+    GdkPixbuf *pb = gdk_pixbuf_new_from_file_at_scale(path, target_size,
+                                                      target_size, TRUE, NULL);
+    if (!pb) return NULL;
+    cairo_surface_t *sf = surface_from_pixbuf(pb);
+    g_object_unref(pb);
     return sf;
 }
 
@@ -3350,9 +3290,8 @@ apps_free(void)
     if (g_wl.xkb_ctx) { xkb_context_unref(g_wl.xkb_ctx); g_wl.xkb_ctx = NULL; }
 }
 
-static cairo_surface_t *surface_from_pixbuf(GdkPixbuf *pb);
 static void panel_begin(cairo_t *cr, double x, double y, double w, double h,
-                        double r, double sh_w, double sh_a, int inset_border);
+                        double r, double sh_w, double sh_a);
 
 static int
 in_rect(double px, double py, double x, double y, double w, double h)
@@ -3382,7 +3321,6 @@ static struct {
     int main_epoll_fd;
     int wl_fd;
     int clock_fd;
-    SoupSession *art_session;
     GSocketService *ctl_service;
     GDBusNodeInfo *notif_node;
     guint notif_obj_reg;
@@ -3450,8 +3388,8 @@ anim_watchdog_tick(gpointer data)
 {
     (void)data;
     gint64 now = g_get_monotonic_time();
-    if (!g_bar.frame_pending && !g_bar.fly_frame_pending &&
-        !g_bar.menu_frame_pending && !g_bar.osk_frame_pending &&
+    if (!g_bar.frame_pending && !g_bar.fly_ps.frame_pending &&
+        !g_bar.menu_ps.frame_pending && !g_bar.osk_ps.frame_pending &&
         (!g_anim_last_tick_us || now - g_anim_last_tick_us > 40000))
         anim_tick_all();
     return G_SOURCE_CONTINUE;
@@ -4356,12 +4294,12 @@ tray_menu_layout(void)
     if (w > TRAY_MENU_MAX_W) w = TRAY_MENU_MAX_W;
     if (w < 120) w = 120;
     g_tm.w = w;
-    g_tm.height = (int)y + PPADDING;
+    g_tm.height = (int)y;
 
     double ix = 0;
     if (g_tm.tray_idx >= 0 && g_tm.tray_idx < g_sni.n_tray)
         ix = tray_icon_x(g_tm.tray_idx) + TRAY_ICON_SIZE / 2.0;
-    g_tm.x = popup_place_x(ix, w, PPADDING);
+    g_tm.x = popup_place_x(ix, w, 0);
     g_tm.y = popup_bottom_y(g_tm.height);
 }
 
@@ -5041,12 +4979,12 @@ static int
 render_due(void)
 {
     return (g_bar.needs_render && g_bar.configured && !g_bar.frame_pending) ||
-           (g_bar.fly_needs_render && g_bar.fly_surf_configured &&
-            !g_bar.fly_frame_pending) ||
-           (g_bar.menu_needs_render && g_bar.menu_surf_configured &&
-            !g_bar.menu_frame_pending) ||
-           (g_bar.osk_needs_render && g_bar.osk_surf_configured &&
-            !g_bar.osk_frame_pending);
+           (g_bar.fly_ps.needs_render && g_bar.fly_ps.surf_configured &&
+            !g_bar.fly_ps.frame_pending) ||
+           (g_bar.menu_ps.needs_render && g_bar.menu_ps.surf_configured &&
+            !g_bar.menu_ps.frame_pending) ||
+           (g_bar.osk_ps.needs_render && g_bar.osk_ps.surf_configured &&
+            !g_bar.osk_ps.frame_pending);
 }
 
 /* Fds currently registered with main_epoll_fd by glib_epoll_poll().
@@ -5613,7 +5551,7 @@ theme_send_wallpaper_accent(int include_settings)
     theme_send_accent("jtimv");
     /* jtsettings normally triggers the toggle; feeding the accent back to it
      * here would make it call jtlabctl again. */
-/*    if (include_settings)*/
+    if (include_settings)
         theme_send_accent("jtsettings");
     theme_send_accent("jtfiles");
     theme_send_accent("jterm");
@@ -5792,7 +5730,7 @@ menu_vis_rows(double mh_body)
 static int
 menu_max_scroll(void)
 {
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mh_body = g_bar.menu_height;
     int vis = menu_vis_rows(mh_body);
     return g_app.menu_n - vis;
 }
@@ -5815,7 +5753,7 @@ static struct scroll_anim menu_anim = {
     .target  = &g_bar.menu_scroll_target_px,
     .src     = &g_bar.menu_anim_src,
     .wants_render = menu_anim_wants_render,
-    .needs_render = &g_bar.menu_needs_render,
+    .needs_render = &g_bar.menu_ps.needs_render,
 };
 
 static void
@@ -5836,7 +5774,7 @@ static void mid_pinned_layout_metrics(double *pad, double *cell, double *gap, in
 static int
 mid_pinned_max_scroll(void)
 {
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mh_body = g_bar.menu_height;
     if (mh_body <= 0) return 0;
     double pad, cell, gap;
     int cols;
@@ -5863,7 +5801,7 @@ static struct scroll_anim mid_pinned_anim = {
     .target  = &g_bar.mid_scroll_target_px,
     .src     = &g_bar.mid_anim_src,
     .wants_render = menu_anim_wants_render,
-    .needs_render = &g_bar.menu_needs_render,
+    .needs_render = &g_bar.menu_ps.needs_render,
 };
 
 static void
@@ -5965,7 +5903,7 @@ menu_sel_move(int dir)
     if (g_app.menu_sel < 0) g_app.menu_sel = 0;
     if (g_app.menu_sel >= g_app.menu_n) g_app.menu_sel = g_app.menu_n - 1;
     if (g_app.menu_sel != old) {
-        double mh_body = g_bar.menu_height - PPADDING;
+        double mh_body = g_bar.menu_height;
         int vis = menu_vis_rows(mh_body);
         if (g_app.menu_sel < g_bar.menu_scroll)
             menu_scroll_set_row(g_app.menu_sel);
@@ -6074,7 +6012,6 @@ calc_menu_height(void)
                         + 2 * menu_search_area();
         double power_h = menu_settings_row_base() + 2 * POWER_ROW_H + 8
                          + POWER_ACTION_COUNT * POWER_ROW_H + MENU_PADDING;
-        double sys_h = sys_column_height();
         double mid_h = 0;
         if (g_app.n_mid_pinned > 0) {
             double pad, cell, gap;
@@ -6086,15 +6023,14 @@ calc_menu_height(void)
                     (mid_rows > 0 ? (mid_rows - 1) * gap : 0) + pad;
         }
         double b = apps_h > power_h ? apps_h : power_h;
-        if (sys_h > b) b = sys_h;
         if (mid_h > b) b = mid_h;
         if ((int)b & 1) b++;
         b += 2;
         if (fabs(b - body) < 0.5) { body = b; break; }
         body = b;
     }
-    int h = PPADDING + (int)(body + 0.5);
-    int max_h = PPADDING + POPUP_BODY_H;
+    int h = (int)(body + 0.5);
+    int max_h = POPUP_BODY_H;
     return h > max_h ? max_h : h;
 }
 
@@ -6107,9 +6043,9 @@ ctx_open(int app_idx, double x, double y)
 
     double cw = CTX_WIDTH;
     double ch = g_ctx.n_items * CTX_ROW_HEIGHT;
-    double mx = MENU_MARGIN_L;
-    double mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mx = 0;
+    double mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+    double mh_body = g_bar.menu_height;
 
     double cx = x + 4;
     cx = clampd(cx, mx, mx + mw - cw);
@@ -6347,7 +6283,7 @@ popup_place_x(double anchor_x, double w, double edge)
 static double
 gpopup_preview_inner_w(void)
 {
-    double max_w = g_bar.width - 2.0 * PPADDING - 2.0 * MENU_PADDING;
+    double max_w = g_bar.width - 2.0 * MENU_PADDING;
     if (max_w < GPOPUP_PREVIEW_CARD_W) max_w = GPOPUP_PREVIEW_CARD_W;
     return max_w;
 }
@@ -6768,6 +6704,7 @@ gpopup_preview_preload_wlr(int *wins, int n, int refresh_stale)
     }
 }
 
+
 static void gpopup_anim_advance(void);
 static void gpopup_anim_start(double tx, double tw, double th, double ts);
 static void gpopup_anim_stop(void);
@@ -6780,6 +6717,9 @@ toplevel_focus_seq(int idx)
     return g_toplevels[idx].focus_seq;
 }
 
+/* Sort a wlr index array most-recently-focused first. Insertion sort is
+ * stable, so windows that have never been focused keep their original
+ * announcement order and sit at the right-hand end. */
 /* Sort parallel wlr/ext index arrays most-recently-focused first. Insertion
  * sort is stable, so windows that have never been focused keep their original
  * announcement order and sit at the right-hand end. */
@@ -6893,8 +6833,8 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
                        (g_gpopup.n_windows - 1) * GPOPUP_PREVIEW_GAP;
     double view_w = content_w < inner_w ? content_w : inner_w;
     double new_w = view_w + 2.0 * MENU_PADDING;
-    double new_x = popup_place_x(cx, new_w, PPADDING);
-    double new_h = PPADDING + MENU_PADDING * 2 + GPOPUP_PREVIEW_CARD_H + 10;
+    double new_x = popup_place_x(cx, new_w, 0);
+    double new_h = MENU_PADDING * 2 + GPOPUP_PREVIEW_CARD_H + 10;
     double new_scroll_max = content_w > view_w ? content_w - view_w : 0;
     double new_scroll = was_open ? g_gpopup.scroll : 0;
     if (new_scroll > new_scroll_max) new_scroll = new_scroll_max;
@@ -6933,7 +6873,7 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
             g_gpopup.anim_elapsed_s = 0.0;
             g_gpopup.anim_src = anim_src_new(gpopup_anim_tick, NULL);
         }
-        if (need) g_bar.fly_needs_render = 1;
+        if (need) g_bar.fly_ps.needs_render = 1;
     }
 
     g_gpopup.w = (int)new_w;
@@ -7031,7 +6971,7 @@ gpopup_anim_tick(gpointer data)
         return G_SOURCE_REMOVE;
     }
     gpopup_anim_advance();
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
     /* <= 0.5 (not <): anim values are snapped to whole pixels, so a
      * fractional target ending in .5 sits exactly 0.5 from its snapped
      * value forever and would never finish at a strict <. */
@@ -7126,7 +7066,7 @@ gpopup_anim_start(double tx, double tw, double th, double ts)
     }
     if (!g_gpopup.anim_src)
         g_gpopup.anim_src = anim_src_new(gpopup_anim_tick, NULL);
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static void
@@ -7348,8 +7288,8 @@ cpop_open(int app_idx, int window_idx, double x)
         }
     }
     g_cpop.w = tw * 1.2;
-    g_cpop.x = popup_place_x(x, g_cpop.w, PPADDING);
-    g_cpop.h = PPADDING + MENU_PADDING * 2 + CTX_ROW_HEIGHT * g_cpop.n_items;
+    g_cpop.x = popup_place_x(x, g_cpop.w, 0);
+    g_cpop.h = MENU_PADDING * 2 + CTX_ROW_HEIGHT * g_cpop.n_items;
     g_cpop.y = popup_bottom_y(g_cpop.h);
     popup_size_changed();
 }
@@ -7373,7 +7313,7 @@ static int
 cpop_hit_test(double px, double py)
 {
     if (!g_cpop.open) return -1;
-    double ch = g_cpop.h - PPADDING;
+    double ch = g_cpop.h;
     if (!in_rect(px, py, g_cpop.x, g_cpop.y, g_cpop.w, ch)) return -1;
     int row = (int)((py - g_cpop.y - MENU_PADDING) / CTX_ROW_HEIGHT);
     if (row < 0 || row >= g_cpop.n_items) return -1;
@@ -7467,11 +7407,11 @@ static void
 volpop_recalc_layout(void)
 {
     double pw = volpop_panel_width();
-    /* Anchor on the bell's centre and let popup_place_x() clamp to PPADDING,
-     * same as every other panel. Handing it a pre-divided right edge used to
-     * subtract pw/2 twice, which pinned the panel TRAY_EDGE_PAD from the
-     * screen edge and ignored PPADDING entirely. */
-    double px = popup_place_x(bell_center_x(), pw, PPADDING);
+    /* Anchor on the bell's centre and let popup_place_x() clamp it to the
+     * screen edge, same as every other panel. Handing it a pre-divided
+     * right edge used to subtract pw/2 twice, which pinned the panel
+     * TRAY_EDGE_PAD from the screen edge. */
+    double px = popup_place_x(bell_center_x(), pw, 0);
     double tab_y = MENU_PADDING;
     double list_y = tab_y + VOL_TAB_H + 4;
     int n_rows = volpop_max_rows();
@@ -7481,7 +7421,7 @@ volpop_recalc_layout(void)
 
     g_volpop.x = px;
     g_volpop.w = pw;
-    g_volpop.h = body_h + PPADDING;
+    g_volpop.h = body_h;
     g_volpop.y = popup_bottom_y(g_volpop.h);
     /* Sub-coordinates are absolute (surface-relative), not panel-relative:
      * the panel need not sit at y=0 when it bottom-anchors inside a taller
@@ -8146,7 +8086,8 @@ wspop_body_h(void)
 static int
 wspop_height(void)
 {
-    return (int)(PPADDING + wspop_body_h());
+    double h = wspop_body_h();
+    return (int)h;
 }
 
 /* Row tops, all derived so drawing and hit-testing cannot drift apart. */
@@ -8164,7 +8105,7 @@ wspop_open(void)
 
     double pw = popup_panel_width();
     double icon_center = workspace_icon_x() + WS_ICON_SIZE / 2.0;
-    g_wspop.x = popup_place_x(icon_center, pw, PPADDING);
+    g_wspop.x = popup_place_x(icon_center, pw, 0);
     g_wspop.w = pw;
     g_wspop.h = wspop_body_h();
     g_wspop.y = popup_bottom_y(wspop_height());
@@ -8210,9 +8151,8 @@ wspop_hit_test(double px, double py)
  * bluetoothctl, ...). State is re-read whenever the panel opens, which
  * covers anything a missed signal left behind.
  *
- * Airplane mode is a dummy button for now: it is drawn in the same row
- * but no backend is hooked up to it, so it never lights up and clicks on
- * it do nothing.
+ * Airplane mode is NetworkManager's AirplaneMode property on the same
+ * object: setting it powers down every radio NM manages at once.
  * ------------------------------------------------------------------------- */
 
 #define RADIO_NM_SERVICE    "org.freedesktop.NetworkManager"
@@ -8240,7 +8180,8 @@ struct radio_state {
     guint bt_removed_sig;           /* BlueZ InterfacesRemoved */
     int wifi_on, wifi_known;
     int bt_on, bt_known;
-    int wifi_pending, bt_pending;   /* our own write is still in flight */
+    int airplane_on, airplane_known;
+    int wifi_pending, bt_pending, airplane_pending; /* own writes in flight */
     int bt_refresh_inflight;        /* a GetManagedObjects is outstanding */
     int bt_refresh_again;           /* ...and another was asked for meanwhile */
     /* Selected BlueZ adapter object path, "" until one is discovered.
@@ -8252,6 +8193,7 @@ struct radio_state {
 static struct radio_state g_radio = { 0 };
 
 static void radio_wifi_refresh(void);
+static void radio_airplane_refresh(void);
 static void radio_bt_refresh(void);
 static void radio_set_refresh_later(int which);
 
@@ -8280,6 +8222,34 @@ radio_wifi_get_cb(GObject *source, GAsyncResult *result, gpointer user_data)
         if (!g_radio.wifi_pending)
             g_radio.wifi_on = g_variant_get_boolean(value) ? 1 : 0;
         g_radio.wifi_known = 1;
+        render_request();
+    }
+    if (value) g_variant_unref(value);
+    if (inner) g_variant_unref(inner);
+    g_variant_unref(reply);
+}
+
+static void
+radio_airplane_get_cb(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+    (void)user_data;
+    GError *err = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(
+        G_DBUS_CONNECTION(source), result, &err);
+    if (!reply) {
+        if (err && !g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+            g_radio.airplane_known = 0;
+            render_request();
+        }
+        g_clear_error(&err);
+        return;
+    }
+    GVariant *inner = g_variant_get_child_value(reply, 0);
+    GVariant *value = inner ? g_variant_get_variant(inner) : NULL;
+    if (value && g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) {
+        if (!g_radio.airplane_pending)
+            g_radio.airplane_on = g_variant_get_boolean(value) ? 1 : 0;
+        g_radio.airplane_known = 1;
         render_request();
     }
     if (value) g_variant_unref(value);
@@ -8399,6 +8369,17 @@ radio_wifi_refresh(void)
 }
 
 static void
+radio_airplane_refresh(void)
+{
+    if (!g_radio.bus) return;
+    g_dbus_connection_call(g_radio.bus, RADIO_NM_SERVICE, RADIO_NM_PATH,
+        RADIO_PROPS_IFACE, "Get",
+        g_variant_new("(ss)", RADIO_NM_IFACE, "AirplaneMode"),
+        G_VARIANT_TYPE("(v)"), G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_airplane_get_cb, NULL);
+}
+
+static void
 radio_bt_refresh(void)
 {
     if (!g_radio.bus) return;
@@ -8422,6 +8403,8 @@ radio_set_refresh_later(int which)
 {
     if (which == RADIO_WIFI)
         radio_wifi_refresh();
+    else if (which == RADIO_AIRPLANE)
+        radio_airplane_refresh();
     else
         radio_bt_refresh();
 }
@@ -8440,6 +8423,8 @@ radio_set_cb(GObject *source, GAsyncResult *result, gpointer user_data)
 
     if (which == RADIO_WIFI) {
         if (g_radio.wifi_pending > 0) g_radio.wifi_pending--;
+    } else if (which == RADIO_AIRPLANE) {
+        if (g_radio.airplane_pending > 0) g_radio.airplane_pending--;
     } else {
         if (g_radio.bt_pending > 0) g_radio.bt_pending--;
     }
@@ -8469,10 +8454,23 @@ radio_props_changed_cb(GDBusConnection *connection, const gchar *sender_name,
     GVariant *changed = g_variant_get_child_value(parameters, 1);
     gboolean on = FALSE;
     if (which == RADIO_WIFI) {
+        int nm_changed = 0;
         if (changed && g_variant_lookup(changed, "WirelessEnabled", "b", &on)) {
             g_radio.wifi_known = 1;
             if (!g_radio.wifi_pending)
                 g_radio.wifi_on = on ? 1 : 0;
+            nm_changed = 1;
+        }
+        if (changed && g_variant_lookup(changed, "AirplaneMode", "b", &on)) {
+            g_radio.airplane_known = 1;
+            if (!g_radio.airplane_pending)
+                g_radio.airplane_on = on ? 1 : 0;
+            nm_changed = 1;
+        }
+        if (nm_changed) {
+            /* Keep the bar's sysfs-driven network icon in step with the
+             * radio state instead of waiting for its next poll. */
+            net_update();
             render_request();
         }
     } else {
@@ -8548,6 +8546,7 @@ radio_ensure(void)
         radio_subscribe_all();
     }
     radio_wifi_refresh();
+    radio_airplane_refresh();
     radio_bt_refresh();
 }
 
@@ -8584,7 +8583,9 @@ radio_shutdown(void)
     g_clear_object(&g_radio.cancel);
     g_radio.wifi_on = g_radio.wifi_known = 0;
     g_radio.bt_on = g_radio.bt_known = 0;
+    g_radio.airplane_on = g_radio.airplane_known = 0;
     g_radio.wifi_pending = g_radio.bt_pending = 0;
+    g_radio.airplane_pending = 0;
     g_radio.bt_refresh_inflight = g_radio.bt_refresh_again = 0;
     g_radio.bt_adapter_path[0] = 0;
 }
@@ -8626,6 +8627,26 @@ radio_bt_toggle(void)
                       g_variant_new_boolean(on)),
         NULL, G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
         g_radio.cancel, radio_set_cb, (gpointer)(intptr_t)RADIO_BLUETOOTH);
+    render_request();
+}
+
+static void
+radio_airplane_toggle(void)
+{
+    radio_ensure();
+    if (!g_radio.bus || !g_radio.airplane_known) {
+        radio_airplane_refresh();
+        return;
+    }
+    int on = !g_radio.airplane_on;
+    g_radio.airplane_on = on;    /* optimistic; the Set reply reconciles */
+    g_radio.airplane_pending++;
+    g_dbus_connection_call(g_radio.bus, RADIO_NM_SERVICE, RADIO_NM_PATH,
+        RADIO_PROPS_IFACE, "Set",
+        g_variant_new("(ssv)", RADIO_NM_IFACE, "AirplaneMode",
+                      g_variant_new_boolean(on)),
+        NULL, G_DBUS_CALL_FLAGS_NONE, RADIO_TIMEOUT_MS,
+        g_radio.cancel, radio_set_cb, (gpointer)(intptr_t)RADIO_AIRPLANE);
     render_request();
 }
 
@@ -8720,7 +8741,7 @@ blue_set_from_x(double px)
     g_nl.pct = np;
     if (g_nl.on)
         blue_apply();
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static void
@@ -8734,7 +8755,7 @@ blue_scroll(int d)
     if (g_nl.on)
         blue_apply();
     blue_save();
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static int
@@ -9087,7 +9108,7 @@ cal_first_weekday(int year, int mon)
 static int
 calpop_height(void)
 {
-    return PPADDING + MENU_PADDING * 2 +
+    return MENU_PADDING * 2 +
            CAL_HEADER_H + CAL_DOW_H + 6 * CAL_CELL_H;
 }
 
@@ -9108,7 +9129,7 @@ calpop_open(void)
     double ph = calpop_height();
     double bell_left = show_desktop_x() - TRAY_GAP - NOTIF_ICON_SIZE;
     double clock_cx = bell_left - TRAY_GAP - time_text_width() / 2.0;
-    g_calpop.x = popup_place_x(clock_cx, pw, PPADDING);
+    g_calpop.x = popup_place_x(clock_cx, pw, 0);
     g_calpop.w = pw;
     g_calpop.h = ph;
     g_calpop.y = popup_bottom_y(g_calpop.h);
@@ -9214,7 +9235,7 @@ wx_small_font(void)
 static int
 wxpop_height(void)
 {
-    return PPADDING + MENU_PADDING * 2 + WX_HEAD_H + WEATHER_DAYS * WX_ROW_H;
+    return MENU_PADDING * 2 + WX_HEAD_H + WEATHER_DAYS * WX_ROW_H;
 }
 
 static void
@@ -9245,7 +9266,7 @@ wxpop_open(void)
     double pw = popup_panel_width();
     double ph = wxpop_height();
     /* Centred on the weather item, then pulled inside the bar's edges. */
-    g_wxpop.x = popup_place_x(wx_x() + wx_width() / 2.0, pw, PPADDING);
+    g_wxpop.x = popup_place_x(wx_x() + wx_width() / 2.0, pw, 0);
     g_wxpop.w = pw;
     g_wxpop.h = ph;
     g_wxpop.y = popup_bottom_y(g_wxpop.h);
@@ -9496,59 +9517,17 @@ clock_font(void)
 static double
 notif_time_text_w(void)
 {
-    static double w = -1;
-    static unsigned gen;
-    if (gen != g_font_gen) {
-        gen = g_font_gen;
-        w = -1;
-    }
-    if (w < 0) {
-        cairo_surface_t *surf =
-            cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-        cairo_t *cr = cairo_create(surf);
-        PangoContext *ctx = pango_cairo_create_context(cr);
-        pango_context_no_antialias(ctx);
-        PangoLayout *tl = pango_layout_new(ctx);
-        pango_layout_set_font_description(tl, clock_font());
-        pango_layout_set_text(tl, "00:00 AM", -1);
-        int tw, th;
-        pango_layout_get_pixel_size(tl, &tw, &th);
-        w = tw;
-        g_object_unref(tl);
-        g_object_unref(ctx);
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-    }
-    return w;
+    static struct text_width_cache cache;
+    /* Fixed-format sample: the header time slot is sized for the widest
+     * "00:00 AM" shape, independent of the current time. */
+    return text_width_cached(&cache, "00:00 AM");
 }
 
 static double
 notif_clear_text_w(void)
 {
-    static double w = -1;
-    static unsigned gen;
-    if (gen != g_font_gen) {
-        gen = g_font_gen;
-        w = -1;
-    }
-    if (w < 0) {
-        cairo_surface_t *surf =
-            cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 1, 1);
-        cairo_t *cr = cairo_create(surf);
-        PangoContext *ctx = pango_cairo_create_context(cr);
-        pango_context_no_antialias(ctx);
-        PangoLayout *tl = pango_layout_new(ctx);
-        pango_layout_set_font_description(tl, clock_font());
-        pango_layout_set_text(tl, "Clear all", -1);
-        int tw, th;
-        pango_layout_get_pixel_size(tl, &tw, &th);
-        w = tw;
-        g_object_unref(tl);
-        g_object_unref(ctx);
-        cairo_destroy(cr);
-        cairo_surface_destroy(surf);
-    }
-    return w;
+    static struct text_width_cache cache;
+    return text_width_cached(&cache, "Clear all");
 }
 
 static double
@@ -9596,7 +9575,7 @@ static double
 notif_bottom_cards_h(void)
 {
     return NOTIF_BOX_GAP + notif_nowplay_card_h() + NOTIF_BOX_GAP +
-           notif_actions_card_h() + PPADDING;
+           notif_actions_card_h();
 }
 
 /* Logical height of the output the bar sits on. The notification panel runs
@@ -9632,7 +9611,7 @@ static void
 notifpop_recalc_layout(void)
 {
     double pw = NOTIF_POPUP_WIDTH;
-    double px = popup_place_x(bell_center_x(), pw, PPADDING);
+    double px = popup_place_x(bell_center_x(), pw, 0);
     g_npop.x = px;
     g_npop.y = 0;
     g_npop.w = pw;
@@ -9761,9 +9740,9 @@ notif_slide_start(void)
     /* The sheet owns its motion: make sure no leftover strip ease wraps the
      * draw in a group (that was the source of the stutter). */
     transition_cancel(&g_fly_trans);
-    transition_begin_open(&g_npop_trans, dist, &g_bar.fly_needs_render);
+    transition_begin_open(&g_npop_trans, dist, &g_bar.fly_ps.needs_render);
     g_npop_trans.horizontal = 1;
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static void
@@ -9778,7 +9757,7 @@ notif_slide_kick(void)
     /* A predecessor is easing out; leave the slide pending for the
      * configure/release path once it finishes. */
     if (popup_ease_out_active()) return;
-    if (g_bar.fly_popup && !g_bar.fly_surf_configured) return;
+    if (g_bar.fly_ps.popup && !g_bar.fly_ps.surf_configured) return;
     g_npop_slide_pending = 0;
     notif_slide_start();
 }
@@ -9856,7 +9835,7 @@ notifpop_close_done(void)
 {
     if (!g_npop.open) return;
     notifpop_clear_state();
-    if (g_bar.fly_dismissed)
+    if (g_bar.fly_ps.dismissed)
         return;
     /* The sheet already slid off-screen; drop the strip without a second
      * flyout fade/slide animation. */
@@ -9872,7 +9851,7 @@ notifpop_close(void)
     if (!g_npop.open || g_npop.closing) return;
     /* The compositor already unmapped the strip, or there is no live surface
      * to animate; tear down immediately. */
-    if (g_bar.fly_dismissed || !g_bar.fly_popup || !g_bar.fly_surf_configured) {
+    if (g_bar.fly_ps.dismissed || !g_bar.fly_ps.popup || !g_bar.fly_ps.surf_configured) {
         notifpop_clear_state();
         return;
     }
@@ -9898,10 +9877,10 @@ notifpop_close(void)
     /* Slide the sheet back out to the right using the same horizontal
      * transition as opening, without fading the content. */
     g_npop.closing = 1;
-    transition_begin_hide(&g_npop_trans, dist, &g_bar.fly_needs_render,
+    transition_begin_hide(&g_npop_trans, dist, &g_bar.fly_ps.needs_render,
                           notifpop_close_done);
     g_npop_trans.horizontal = 1;
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static int
@@ -10118,7 +10097,7 @@ static struct scroll_anim notif_anim = {
     .target   = &g_npop.target_scroll,
     .src      = &g_npop.anim_src,
     .wants_render = notif_anim_wants_render,
-    .needs_render = &g_bar.fly_needs_render,
+    .needs_render = &g_bar.fly_ps.needs_render,
 };
 
 static void
@@ -10129,7 +10108,7 @@ notifpop_scroll(double delta)
         return;
     /* Only the flyout surface moves; don't dirty the bar on every wheel
      * event. The scroll tick repaints each frame from here on. */
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static void
@@ -10762,10 +10741,10 @@ wlp_height(void)
 {
     int rows = wlp_rows();
     if (rows >= WALL_VISIBLE_ROWS)
-        return PPADDING + POPUP_BODY_H;
+        return POPUP_BODY_H;
     int content = WALL_HEADER_H + MENU_PADDING +
                   rows * (WALL_THUMB_H + WALL_LABEL_H + WALL_THUMB_GAP) +
-                  MENU_PADDING + PPADDING;
+                  MENU_PADDING;
     return content;
 }
 
@@ -10792,7 +10771,7 @@ wlp_open(void)
          * rebuilding thumbnails for a second time. */
         transition_cancel(&g_wlp_trans);
         g_wlp.closing = 0;
-        g_bar.fly_needs_render = 1;
+        g_bar.fly_ps.needs_render = 1;
         return;
     }
     if (g_wlp.loader) {
@@ -10812,7 +10791,7 @@ wlp_open(void)
 
     double pw = wlp_width();
     double ph = wlp_height();
-    g_wlp.x = popup_place_x(g_bar.width / 2.0, pw, PPADDING);
+    g_wlp.x = popup_place_x(g_bar.width / 2.0, pw, 0);
     g_wlp.w = pw;
     g_wlp.h = ph;
     wlp_reposition();
@@ -10845,12 +10824,12 @@ wlp_open(void)
     /* When the strip is already up at its resting size (the full-height
      * notification sheet), the picker has to animate itself; otherwise the
      * strip's configure eases it in as usual. */
-    if (g_bar.fly_popup && g_bar.fly_surf_configured &&
+    if (g_bar.fly_ps.popup && g_bar.fly_ps.surf_configured &&
         !g_fly_trans.pending_open && !g_fly_trans.closing &&
         !g_fly_trans.active) {
         transition_begin_open(&g_wlp_trans, g_wlp.h,
-                              &g_bar.fly_needs_render);
-        g_bar.fly_needs_render = 1;
+                              &g_bar.fly_ps.needs_render);
+        g_bar.fly_ps.needs_render = 1;
     }
 }
 
@@ -10865,7 +10844,7 @@ static struct scroll_anim wlp_anim = {
     .target   = &g_wlp.target_px,
     .src      = &g_wlp.anim_src,
     .on_frame = wlp_anim_on_frame,
-    .needs_render = &g_bar.fly_needs_render,
+    .needs_render = &g_bar.fly_ps.needs_render,
 };
 
 static void
@@ -10918,23 +10897,23 @@ wlp_close(void)
      * itself easing out, and a second animation would fight it. */
     int strip_anim = g_fly_trans.active || g_fly_trans.pending_open ||
                      g_fly_trans.closing;
-    if (!g_npop.open || strip_anim || g_bar.fly_dismissed ||
-        !g_bar.fly_popup || !g_bar.fly_surf_configured) {
+    if (!g_npop.open || strip_anim || g_bar.fly_ps.dismissed ||
+        !g_bar.fly_ps.popup || !g_bar.fly_ps.surf_configured) {
         wlp_finish_close();
         return;
     }
 
     g_wlp.closing = 1;
-    transition_begin_hide(&g_wlp_trans, g_wlp.h, &g_bar.fly_needs_render,
+    transition_begin_hide(&g_wlp_trans, g_wlp.h, &g_bar.fly_ps.needs_render,
                           wlp_close_done);
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static int
 wlp_hit_test(double px, double py)
 {
     if (!g_wlp.open || g_wlp.closing) return -1;
-    double body_h = g_wlp.h - PPADDING;
+    double body_h = g_wlp.h;
     if (!in_rect(px, py, g_wlp.x, g_wlp.y, g_wlp.w, body_h)) return -1;
 
     double gy = g_wlp.y + WALL_HEADER_H + MENU_PADDING - g_wlp.scroll;
@@ -10992,26 +10971,21 @@ static void
 bg_commit(struct output_entry *o)
 {
     if (!o->bg_surface || !o->bg_configured || !o->bg_cairo) return;
-    int scale = o->bg_scale > 0 ? o->bg_scale : 1;
-    int phys_w = o->bg_width * scale;
-    int phys_h = o->bg_height * scale;
-    int stride = cairo_image_surface_get_stride(o->bg_cairo);
-    if (!o->bg_pool.buffer)
-        o->bg_pool.buffer = shm_pool_create_buffer(&o->bg_pool, phys_w, phys_h,
-                                                   stride, WL_SHM_FORMAT_ARGB8888);
-    if (!o->bg_pool.buffer) return;
-
     cairo_surface_flush(o->bg_cairo);
-    wl_surface_set_buffer_scale(o->bg_surface, scale);
-    wl_surface_attach(o->bg_surface, o->bg_pool.buffer, 0, 0);
-    wl_surface_damage_buffer(o->bg_surface, 0, 0, phys_w, phys_h);
-
-    if (o->bg_frame_cb) { wl_callback_destroy(o->bg_frame_cb); o->bg_frame_cb = NULL; }
-    o->bg_frame_cb = wl_surface_frame(o->bg_surface);
-    if (!o->bg_frame_cb) return;
-    wl_callback_add_listener(o->bg_frame_cb, &bg_frame_listener, o);
-    o->bg_frame_pending = 1;
-    wl_surface_commit(o->bg_surface);
+    struct surf_commit c = {
+        .ready = 1,
+        .surface = o->bg_surface,
+        .pool = &o->bg_pool,
+        .cairo = o->bg_cairo,
+        .width = o->bg_width,
+        .height = o->bg_height,
+        .scale = o->bg_scale,
+        .frame_cb = &o->bg_frame_cb,
+        .frame_pending = &o->bg_frame_pending,
+        .listener = &bg_frame_listener,
+        .listener_data = o,
+    };
+    surf_commit(&c);
 }
 
 /* wall == NULL clears the surface (wallpaper switched off, or the file would
@@ -11713,10 +11687,6 @@ shot_overlay_render(struct shot_overlay *ov)
         return;
     }
 
-    int scale = ov->scale > 0 ? ov->scale : 1;
-    int phys_w = ov->width * scale;
-    int phys_h = ov->height * scale;
-    int stride = cairo_image_surface_get_stride(ov->cairo);
     cairo_t *cr = ov->cr;
 
     cairo_save(cr);
@@ -11772,21 +11742,21 @@ shot_overlay_render(struct shot_overlay *ov)
         cairo_restore(cr);
     }
 
-    if (!ov->pool.buffer)
-        ov->pool.buffer = shm_pool_create_buffer(&ov->pool, phys_w, phys_h,
-                                                 stride, WL_SHM_FORMAT_ARGB8888);
-    if (!ov->pool.buffer) return;
-
     cairo_surface_flush(ov->cairo);
-    wl_surface_set_buffer_scale(ov->surface, scale);
-    wl_surface_attach(ov->surface, ov->pool.buffer, 0, 0);
-    wl_surface_damage_buffer(ov->surface, 0, 0, phys_w, phys_h);
-
-    if (ov->frame_cb) wl_callback_destroy(ov->frame_cb);
-    ov->frame_cb = wl_surface_frame(ov->surface);
-    wl_callback_add_listener(ov->frame_cb, &shot_frame_listener, ov);
-    ov->frame_pending = 1;
-    wl_surface_commit(ov->surface);
+    struct surf_commit c = {
+        .ready = 1,
+        .surface = ov->surface,
+        .pool = &ov->pool,
+        .cairo = ov->cairo,
+        .width = ov->width,
+        .height = ov->height,
+        .scale = ov->scale,
+        .frame_cb = &ov->frame_cb,
+        .frame_pending = &ov->frame_pending,
+        .listener = &shot_frame_listener,
+        .listener_data = ov,
+    };
+    surf_commit(&c);
 }
 
 static void
@@ -12359,15 +12329,15 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
      * (paced by fly_frame_pending in main_loop) instead of dirtying the
      * bar surface too -- the bar does not change while thumbnails load. */
     if (need_render || loaded < g_wlp.n_entries)
-        g_bar.fly_needs_render = 1;
+        g_bar.fly_ps.needs_render = 1;
 
     double px = g_wlp.x;
     double py = g_wlp.y;
     double pw = g_wlp.w;
-    double body_h = g_wlp.h - PPADDING;
-    double r = PRADIUS;
+    double body_h = g_wlp.h;
+    double r = 0;
 
-    panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+    panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
     /* Header */
     {
@@ -12906,7 +12876,7 @@ draw_shadow(cairo_t *cr, double x, double y, double w, double h, double r, doubl
 
 static void
 panel_begin(cairo_t *cr, double x, double y, double w, double h, double r,
-            double sh_w, double sh_a, int inset_border)
+            double sh_w, double sh_a)
 {
     draw_shadow(cr, x, y, w, h, r, sh_w, sh_a);
 
@@ -12917,14 +12887,9 @@ panel_begin(cairo_t *cr, double x, double y, double w, double h, double r,
     cairo_fill(cr);
 
     cairo_set_source_rgba(cr, COLOR(PBCOLOR), PBALPHA);
-    cairo_set_line_width(cr, PBWIDTH);
+    cairo_set_line_width(cr, 0);    /* hairline: crisper than a 1px stroke */
     cairo_new_path(cr);
-    if (inset_border) {
-        rounded_rect(cr, x + PBWIDTH / 2.0, y + PBWIDTH / 2.0,
-                     w - PBWIDTH, h - PBWIDTH, r);
-    } else {
-        rounded_rect(cr, x, y, w, h, r);
-    }
+    rounded_rect(cr, x, y, w, h, r);
     cairo_stroke(cr);
 
     cairo_save(cr);
@@ -13411,9 +13376,7 @@ avatar_load(void)
         g_object_unref(pb);
         return;
     }
-    cairo_surface_t *sf = png_load(g_profile.photo, PROFILE_PHOTO_SIZE);
-    if (!sf) sf = icon_load_svg(g_profile.photo, PROFILE_PHOTO_SIZE);
-    g_avatar = sf;
+    g_avatar = png_load(g_profile.photo, PROFILE_PHOTO_SIZE);
 }
 
 static void
@@ -13449,7 +13412,7 @@ avatar_default_draw(cairo_t *cr, double cx, double cy, double r)
 static void
 avatar_draw(cairo_t *cr)
 {
-    double cx = MENU_MARGIN_L + POWER_COL_W / 2.0;
+    double cx = POWER_COL_W / 2.0;
     double cy = menu_avatar_top() + PROFILE_PHOTO_SIZE / 2.0;
     double r = PROFILE_PHOTO_SIZE / 2.0;
 
@@ -13723,16 +13686,33 @@ art_download_finish(GObject *src, GAsyncResult *res, gpointer data)
     if (g_bar.menu_open) render_request();
 }
 
+/* The one SoupSession shared by album-art and weather fetches. A
+ * SoupSession binds to the thread-default context when created, and only
+ * g_sni.glib_ctx is ever iterated by the main loop, so guarantee that
+ * context here rather than depend on the caller's ordering. */
+static SoupSession *
+jtlab_soup_session(void)
+{
+    if (!g_sni.glib_ctx) {
+        g_sni.glib_ctx = g_main_context_new();
+        g_main_context_push_thread_default(g_sni.glib_ctx);
+    }
+    if (!g_wx.session) {
+        g_wx.session = soup_session_new_with_options("timeout", 15, NULL);
+        if (g_wx.session)
+            soup_session_set_user_agent(g_wx.session, WEATHER_UA);
+    }
+    return g_wx.session;
+}
+
 static void
 art_download_start(const char *url, const char *cache)
 {
-    if (!g_sni.art_session) {
-        g_sni.art_session = soup_session_new_with_options("timeout", 15, NULL);
-        if (!g_sni.art_session) return;
-    }
+    SoupSession *session = jtlab_soup_session();
+    if (!session) return;
     SoupMessage *msg = soup_message_new("GET", url);
     if (!msg) return;
-    soup_session_send_and_read_async(g_sni.art_session, msg, G_PRIORITY_DEFAULT,
+    soup_session_send_and_read_async(session, msg, G_PRIORITY_DEFAULT,
                                      NULL, art_download_finish, g_strdup(cache));
     g_object_unref(msg);
 }
@@ -13918,20 +13898,7 @@ wx_loc_save(void)
 static int
 wx_get(const char *url, GAsyncReadyCallback cb)
 {
-    /* A SoupSession binds to the thread-default context when it is created, and
-     * only g_sni.glib_ctx is ever iterated by the main loop. tray_init() sets
-     * that up, but wx can be reached before it, so guarantee it here rather
-     * than depend on the caller's ordering. */
-    if (!g_sni.glib_ctx) {
-        g_sni.glib_ctx = g_main_context_new();
-        g_main_context_push_thread_default(g_sni.glib_ctx);
-    }
-    if (!g_wx.session) {
-        g_wx.session = soup_session_new_with_options("timeout", 15, NULL);
-        if (g_wx.session)
-            soup_session_set_user_agent(g_wx.session, WEATHER_UA);
-    }
-    if (!g_wx.session) return 0;
+    if (!jtlab_soup_session()) return 0;
     SoupMessage *msg = soup_message_new("GET", url);
     if (!msg) return 0;
     /* Carry the generation so a reply from before a settings reload can be
@@ -14152,57 +14119,6 @@ wx_maybe_refresh(void)
         wx_fetch_forecast();
 }
 
-static void
-sys_stats_refresh(void)
-{
-    long long total = -1, avail = -1;
-    FILE *f = fopen("/proc/meminfo", "r");
-    if (f) {
-        char line[256];
-        while (fgets(line, sizeof(line), f)) {
-            if (strncmp(line, "MemTotal:", 9) == 0)
-                sscanf(line + 9, "%lld", &total);
-            else if (strncmp(line, "MemAvailable:", 13) == 0)
-                sscanf(line + 13, "%lld", &avail);
-            else if (strncmp(line, "MemFree:", 8) == 0 && avail < 0)
-                sscanf(line + 8, "%lld", &avail);
-            if (total >= 0 && avail >= 0) break;
-        }
-        fclose(f);
-    }
-    if (total > 0 && avail >= 0)
-        g_sys.pct[SYS_STAT_RAM] = 100.0 * (double)(total - avail) / (double)total;
-
-    f = fopen("/proc/stat", "r");
-    if (f) {
-        long long user, nice, sys, idle, iowait, irq, softirq, steal;
-        int got = fscanf(f, "cpu %lld %lld %lld %lld %lld %lld %lld %lld",
-                         &user, &nice, &sys, &idle, &iowait, &irq, &softirq, &steal);
-        fclose(f);
-        if (got == 8) {
-            long long idle_all = idle + iowait;
-            long long tsum = user + nice + sys + idle_all + irq + softirq + steal;
-            if (g_sys.cpu_prev_valid) {
-                long long dt = tsum - g_sys.cpu_prev_total;
-                long long di = idle_all - g_sys.cpu_prev_idle;
-                if (dt > 0) {
-                    double pct = 100.0 * (double)(dt - di) / (double)dt;
-                    pct = clampd(pct, 0, 100);
-                    g_sys.pct[SYS_STAT_CPU] = pct;
-                }
-            }
-            g_sys.cpu_prev_total = tsum;
-            g_sys.cpu_prev_idle = idle_all;
-            g_sys.cpu_prev_valid = 1;
-        }
-    }
-
-    int64_t now = now_ms();
-    double t = (double)now / 1000.0;
-    double g = 18 + 14 * sin(t / 13.0) + 7 * sin(t / 4.3);
-    g = clampd(g, 0, 100);
-    g_sys.pct[SYS_STAT_GPU] = g;
-}
 
 static void mpris_props_cb(GDBusConnection *conn, const gchar *sender,
     const gchar *path, const gchar *iface, const gchar *sig,
@@ -14530,12 +14446,6 @@ sys_init(void)
     }
 }
 
-static int
-sys_column_height(void)
-{
-    /* now playing only (no RAM/CPU/GPU stats) */
-    return 2 * MENU_PADDING + 8 + SYS_THUMB + 6 + SYS_CTRL_BTN + MENU_PADDING;
-}
 
 static void
 sys_draw_text(cairo_t *cr, double x, double y, double w, double h,
@@ -14558,26 +14468,6 @@ sys_draw_text(cairo_t *cr, double x, double y, double w, double h,
     g_object_unref(pl);
 }
 
-__attribute__((unused)) static void
-sys_draw_bar(cairo_t *cr, double x, double y, double w, double pct,
-             unsigned rgb)
-{
-    double bh = 4;
-    cairo_new_path(cr);
-    cairo_set_source_rgba(cr, 1, 1, 1, 0.12);
-    rounded_rect(cr, x, y, w, bh, 2);
-    cairo_fill(cr);
-    double fw = w * (pct > 100 ? 1.0 : pct / 100.0);
-    if (fw > 0.5) {
-        cairo_new_path(cr);
-        cairo_set_source_rgba(cr,
-                              ((rgb >> 16) & 0xFF) / 255.0,
-                              ((rgb >> 8) & 0xFF) / 255.0,
-                              (rgb & 0xFF) / 255.0, 1.0);
-        rounded_rect(cr, x, y, fw, bh, 2);
-        cairo_fill(cr);
-    }
-}
 
 static void
 sys_draw_ctrl_glyph(cairo_t *cr, int idx, double cx, double cy)
@@ -14625,101 +14515,7 @@ sys_draw_ctrl_glyph(cairo_t *cr, int idx, double cx, double cy)
     }
 }
 
-__attribute__((unused)) static void
-sys_draw(cairo_t *cr, double mx, double my, double mh_body, double apad)
-{
-    (void)mh_body;
-    double sx = mx + POWER_COL_W + MENU_WIDTH + MENU_MID_GAP;
-    double sxp = sx + SYS_PAD;
-    double avail = SYS_COL_W - 2 * SYS_PAD;
-    double th_y = my + apad + 2;
 
-    cairo_new_path(cr);
-    rounded_rect(cr, sxp, th_y, SYS_THUMB, SYS_THUMB, 4);
-    cairo_set_source_rgba(cr, 0.13, 0.13, 0.13, 1.0);
-    cairo_fill(cr);
-    if (g_sys.art) {
-        cairo_save(cr);
-        rounded_rect(cr, sxp, th_y, SYS_THUMB, SYS_THUMB, 4);
-        cairo_clip(cr);
-        int w = cairo_image_surface_get_width(g_sys.art);
-        int h = cairo_image_surface_get_height(g_sys.art);
-        double sc = (w > h ? (double)SYS_THUMB / w : (double)SYS_THUMB / h);
-        double dw = w * sc, dh = h * sc;
-        double dx = sxp + (SYS_THUMB - dw) / 2.0;
-        double dy = th_y + (SYS_THUMB - dh) / 2.0;
-        cairo_set_source_surface(cr, g_sys.art, dx, dy);
-        cairo_rectangle(cr, dx, dy, dw, dh);
-        cairo_fill(cr);
-        cairo_restore(cr);
-    } else {
-        cairo_new_path(cr);
-        double cx = sxp + SYS_THUMB / 2.0, cy = th_y + SYS_THUMB / 2.0;
-        cairo_set_source_rgba(cr, 1, 1, 1, 0.30);
-        cairo_set_line_width(cr, 2);
-        cairo_move_to(cr, cx - 1, cy + 10);
-        cairo_line_to(cr, cx - 1, cy - 8);
-        cairo_stroke(cr);
-        cairo_new_path(cr);
-        cairo_arc(cr, cx - 7, cy + 10, 6, 0, 2 * M_PI);
-        cairo_arc(cr, cx + 5, cy + 10, 6, 0, 2 * M_PI);
-        cairo_fill(cr);
-    }
-
-    double tx = sxp + SYS_THUMB + 8;
-    double tw = (sx + SYS_COL_W - SYS_PAD) - tx;
-    const char *title = g_sys.track[0] ? g_sys.track : "No music";
-    sys_draw_text(cr, tx, th_y, tw, 18, title, SYS_FONT_SIZE,
-                  COLOR(MENU_FG_HEX), 1.0,
-                  PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
-    const char *artist = g_sys.artist[0] ? g_sys.artist : g_sys.album;
-    sys_draw_text(cr, tx, th_y + 17, tw, 15, artist ? artist : "",
-                  SYS_FONT_SMALL, 0.75, 0.75, 0.75, 1.0,
-                  PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
-    const char *album = (g_sys.artist[0] && g_sys.album[0]) ? g_sys.album : "";
-    sys_draw_text(cr, tx, th_y + 31, tw, 15, album,
-                  SYS_FONT_SMALL, 0.55, 0.55, 0.55, 1.0,
-                  PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
-
-    double cy = th_y + SYS_THUMB + 6;
-    double btn_w = SYS_CTRL_BTN;
-    double gap = 8;
-    double x0 = sxp + (avail - 3 * btn_w - 2 * gap) / 2.0;
-    int has_player = g_sys.player_bus[0] != 0;
-    for (int i = 0; i < 3; i++) {
-        double bx = x0 + i * (btn_w + gap);
-        if (has_player && g_sys.ctrl_hover == i) {
-            cairo_new_path(cr);
-            cairo_set_source_rgba(cr, COLOR(MENU_HOVER_HEX),
-                                  MENU_HOVER_A);
-            rounded_rect(cr, bx, cy, btn_w, btn_w, 4);
-            cairo_fill(cr);
-        }
-        cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX),
-                              has_player ? 0.85 : 0.25);
-        sys_draw_ctrl_glyph(cr, i, bx + btn_w / 2.0, cy + btn_w / 2.0);
-    }
-
-}
-
-static int
-sys_ctrl_hit_test(double px, double py)
-{
-    if (!g_bar.menu_open || !g_sys.player_bus[0]) return -1;
-    double mx = MENU_MARGIN_L;
-    double sx = mx + POWER_COL_W + MENU_WIDTH;
-    double avail = SYS_COL_W - 2 * SYS_PAD;
-    double btn_w = SYS_CTRL_BTN;
-    double gap = 8;
-    double x0 = sx + SYS_PAD + (avail - 3 * btn_w - 2 * gap) / 2.0;
-    double y0 = 2 * MENU_PADDING + 8 + SYS_THUMB + 6;
-    for (int i = 0; i < 3; i++) {
-        double bx = x0 + i * (btn_w + gap);
-        if (in_rect(px, py, bx, y0, btn_w, btn_w))
-            return i;
-    }
-    return -1;
-}
 
 static void
 sys_tick(void)
@@ -14755,18 +14551,6 @@ sys_tick(void)
         mpris_refresh();
     }
 
-    if (!g_bar.menu_open) return;
-
-    sys_stats_refresh();
-    int changed = 0;
-    for (int i = 0; i < SYS_STAT_COUNT; i++) {
-        int shown = (int)(g_sys.pct[i] + 0.5);
-        if (shown != g_sys.pct_shown[i])
-            changed = 1;
-        g_sys.pct_shown[i] = shown;
-    }
-    if (changed)
-        render_request();
 }
 
 /* Build (or reuse) an app's shaped menu-row label. Labels used to be
@@ -14819,10 +14603,10 @@ menu_name_layouts_warm_all(void)
     if (g_app.n_apps == 0) return;
     menu_filter_update();
     int mh = calc_menu_height();
-    int ellipsize = g_app.menu_n > menu_vis_rows(mh - PPADDING) ? 1 : 0;
-    double text_x = MENU_MARGIN_L + POWER_COL_W + MENU_PADDING + 4 +
+    int ellipsize = g_app.menu_n > menu_vis_rows(mh) ? 1 : 0;
+    double text_x = POWER_COL_W + MENU_PADDING + 4 +
                     (MENU_ROW_ICON + 8);
-    double text_max_x = MENU_MARGIN_L + POWER_COL_W + MENU_WIDTH -
+    double text_max_x = POWER_COL_W + MENU_WIDTH -
                         MENU_PADDING - 4;
     int width_px = (int)(text_max_x - text_x);
     cairo_surface_t *surf =
@@ -14842,13 +14626,13 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 {
     if (!g_bar.menu_open || mh <= 0) return;
 
-    int mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
-    double r = PRADIUS;
-    double mx = MENU_MARGIN_L;
+    int mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+    double r = 0;
+    double mx = 0;
     double my = 0;
-    double mh_body = mh - PPADDING;
+    double mh_body = mh;
 
-        panel_begin(cr, mx, my, mw, mh_body, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, mx, my, mw, mh_body, r, 0, 0.0);
 
     static const char *power_labels[POWER_ACTION_COUNT + 2] = {
         "Suspend", "Log out", "Reboot", "Power off", "Settings", "Lock",
@@ -14991,7 +14775,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         double bottom = my + mh_body - pad;
         double gy = top - round(g_bar.mid_anim_px);
         cairo_save(cr);
-        cairo_rectangle(cr, mid_x, top, (double)(SYS_COL_W + MENU_MID_GAP), bottom - top);
+        cairo_rectangle(cr, mid_x, top, (double)(MENU_MID_GAP), bottom - top);
         cairo_clip(cr);
         for (int i = 0; i < g_app.n_mid_pinned; i++) {
             int app_idx = g_app.mid_pinned[i];
@@ -15047,9 +14831,9 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         double cr2_y = g_ctx.y;
         double cw = CTX_WIDTH;
         double ch = g_ctx.n_items * CTX_ROW_HEIGHT;
-        double crad = PRADIUS;
+        double crad = 0;
 
-        panel_begin(cr, cr2_x, cr2_y, cw, ch, crad, CTX_SHADOW_W, CTX_SHADOW_A, 0);
+        panel_begin(cr, cr2_x, cr2_y, cw, ch, crad, CTX_SHADOW_W, CTX_SHADOW_A);
 
         const char *pin_label = pinned_is(g_ctx.target_app) ? "Unpin from bar" : "Pin to bar";
         const char *mid_label = mid_pinned_is(g_ctx.target_app) ? "Unpin from panel" : "Pin to panel";
@@ -15108,7 +14892,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 static void
 mid_pinned_layout_metrics(double *pad, double *cell, double *gap, int *cols)
 {
-    double mid_w = (double)(SYS_COL_W + MENU_MID_GAP);
+    double mid_w = (double)(MENU_MID_GAP);
     double p = 10;
     double c = 76.0;
     double g = 10.0;
@@ -15129,19 +14913,19 @@ static int
 midpinned_area_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return 0;
-    double mx = MENU_MARGIN_L;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mx = 0;
+    double mh_body = g_bar.menu_height;
     if (mh_body <= 0) return 0;
     double mid_x = mx + POWER_COL_W + MENU_WIDTH;
-    return in_rect(px, py, mid_x, 0, (double)(SYS_COL_W + MENU_MID_GAP), mh_body);
+    return in_rect(px, py, mid_x, 0, (double)(MENU_MID_GAP), mh_body);
 }
 
 static int
 midpinned_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return -1;
-    double mx = MENU_MARGIN_L;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mx = 0;
+    double mh_body = g_bar.menu_height;
     if (mh_body <= 0) return -1;
     double mid_x = mx + POWER_COL_W + MENU_WIDTH;
     double pad, cell, gap;
@@ -15167,8 +14951,8 @@ midpinned_hit_test(double px, double py)
 static int
 midpinned_drop_index(double px, double py)
 {
-    double mx = MENU_MARGIN_L;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mx = 0;
+    double mh_body = g_bar.menu_height;
     if (mh_body <= 0) return -1;
     double mid_x = mx + POWER_COL_W + MENU_WIDTH;
     double pad, cell, gap;
@@ -15469,6 +15253,18 @@ bar_app_tip_popup_h(void)
  * flyout_update_size()); it no longer defines where panels anchor -- that
  * is the surface height (bar_y_offset()). The keyboard lives on its own
  * surface and deliberately does not contribute. */
+/* True when the only thing on the flyout strip is the bar-app tooltip:
+ * no panel is open, so the popup takes no grab and a compositor dismissal
+ * just tears it down. */
+static int
+flyout_tip_only(void)
+{
+    return bar_app_tip_popup_h() > 0 &&
+           !g_gpopup.open && !g_cpop.open && !g_volpop.open &&
+           !g_tm.open && !g_wspop.open && !g_npop.open &&
+           !g_calpop.open && !g_wlp.open && !g_wxpop.open;
+}
+
 static int
 flyout_other_height(void)
 {
@@ -15528,7 +15324,7 @@ static void
 osk_recalc_geometry(void)
 {
     g_osk.w = OSK_WIDTH;
-    double max_w = g_bar.width - 2.0 * PPADDING;
+    double max_w = g_bar.width;
     if (g_osk.w > max_w)
         g_osk.w = max_w;
     if (g_osk.w < 1.0)
@@ -15542,17 +15338,17 @@ osk_recalc_geometry(void)
          * the right edge has to include MENU_MID_GAP as well. If the output is
          * too narrow to fit both side by side, push the keyboard as far right
          * as it can go instead of leaving it centred behind the launcher. */
-        double menu_right = MENU_MARGIN_L + POWER_COL_W + MENU_WIDTH +
-                            MENU_MID_GAP + SYS_COL_W;
-        double max_x = g_bar.width - PPADDING - g_osk.w;
+        double menu_right = POWER_COL_W + MENU_WIDTH +
+                            MENU_MID_GAP;
+        double max_x = g_bar.width - g_osk.w;
         if (max_x < 0) max_x = 0;
-        double shifted = menu_right + PPADDING;
+        double shifted = menu_right;
         if (shifted > max_x) shifted = max_x;
         x = shifted;
     }
     g_osk.x_target = x;
     g_osk.y = 0.0;
-    g_osk.h = osk_body_h() + PPADDING;
+    g_osk.h = osk_body_h();
 }
 
 static void
@@ -15612,16 +15408,23 @@ osk_create_keyboard(void)
     if (!g_wl.xkb_ctx)
         return 0;
 
-    struct xkb_rule_names names = {
-        .rules = NULL,
-        .model = NULL,
-        .layout = "us",
-        .variant = NULL,
-        .options = NULL,
-    };
-    struct xkb_keymap *km =
-        xkb_keymap_new_from_names(g_wl.xkb_ctx, &names,
-                                  XKB_KEYMAP_COMPILE_NO_FLAGS);
+    /* Upload the compositor's own keymap when we have one (the physical
+     * keyboard handler keeps it parsed), so the OSK types in the user's
+     * layout instead of a hardcoded "us". Fall back to "us" only when no
+     * compositor keymap has arrived yet. */
+    struct xkb_keymap *km = g_wl.xkb_keymap
+        ? xkb_keymap_ref(g_wl.xkb_keymap) : NULL;
+    if (!km) {
+        struct xkb_rule_names names = {
+            .rules = NULL,
+            .model = NULL,
+            .layout = "us",
+            .variant = NULL,
+            .options = NULL,
+        };
+        km = xkb_keymap_new_from_names(g_wl.xkb_ctx, &names,
+                                       XKB_KEYMAP_COMPILE_NO_FLAGS);
+    }
     if (!km)
         return 0;
 
@@ -15741,7 +15544,7 @@ osk_press_flash_stop(void)
     if (g_osk.press_key < 0)
         return;
     g_osk.press_key = -1;
-    g_bar.osk_needs_render = 1;
+    g_bar.osk_ps.needs_render = 1;
 }
 
 /* Light the key up while the pointer button is down; the release clears it.
@@ -15751,7 +15554,7 @@ static void
 osk_press_flash(int idx)
 {
     g_osk.press_key = idx;
-    g_bar.osk_needs_render = 1;
+    g_bar.osk_ps.needs_render = 1;
 }
 
 static void
@@ -15928,9 +15731,9 @@ osk_draw_key(cairo_t *cr, PangoLayout *pl, const struct osk_key *k,
 static void
 osk_draw(cairo_t *cr, PangoLayout *pl)
 {
-    double body_h = g_osk.h - PPADDING;
+    double body_h = g_osk.h;
     panel_begin(cr, g_osk.x, g_osk.y, g_osk.w, body_h,
-                PRADIUS, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+                0, 0, 0.0);
 
     for (int row = 0; row < OSK_ROWS; row++) {
         double y = osk_row_y(row);
@@ -16266,8 +16069,7 @@ draw_radio_glyph(cairo_t *cr, int radio, double cx, double cy, double sz)
  * accent (white icon and label on top); off rests like the action
  * buttons above. Hover turns every off button in the card (Speedtest /
  * Wallpaper / Screenshot included) to the MENU_HOVER_HEX fill with the
- * 0.20 border and full-alpha icon/label -- the dummy airplane button
- * included, visually only, since its click still does nothing. A lit
+ * 0.20 border and full-alpha icon/label. A lit
  * radio keeps its accent under hover instead, lightened toward white
  * so the hover still reads: the accent must not go away. An unknown
  * radio (no NetworkManager / adapter seen yet) rests dimmed until its
@@ -16284,10 +16086,12 @@ notif_radio_row_draw(cairo_t *cr)
 
     for (int i = 0; i < RADIO_COUNT; i++) {
         double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
-        int airplane = i == RADIO_AIRPLANE;
-        int known = !airplane &&
-            (i == RADIO_WIFI ? g_radio.wifi_known : g_radio.bt_known);
-        int on = known && (i == RADIO_WIFI ? g_radio.wifi_on : g_radio.bt_on);
+        int known = i == RADIO_WIFI ? g_radio.wifi_known :
+                    i == RADIO_BLUETOOTH ? g_radio.bt_known :
+                    g_radio.airplane_known;
+        int on = known && (i == RADIO_WIFI ? g_radio.wifi_on :
+                           i == RADIO_BLUETOOTH ? g_radio.bt_on :
+                           g_radio.airplane_on);
         int hover = g_npop.hover_radio == i;
 
         cairo_new_path(cr);
@@ -16318,8 +16122,6 @@ notif_radio_row_draw(cairo_t *cr)
         double ix = bx + 10;
         double ia = on || hover ? 1.0 : (known ? 0.75 : 0.35);
         double ta = on || hover ? 1.0 : (known ? 0.85 : 0.40);
-        if (airplane && !hover)
-            ia = ta = 0.35;
         cairo_set_source_rgba(cr, COLOR(FG_HEX), ia);
         cairo_set_line_width(cr, WS_ICON_LW);
         cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
@@ -16369,13 +16171,13 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         if (g_gpopup.animating) gpopup_anim_advance();
         double cur_h = g_gpopup.animating ? g_gpopup.anim_h : (double)g_gpopup.h;
         double pw = g_gpopup.animating ? g_gpopup.anim_w : (double)g_gpopup.w;
-        double ph = cur_h - PPADDING;
+        double ph = cur_h;
         double px = g_gpopup.animating ? g_gpopup.anim_x : g_gpopup.x;
         double py = g_gpopup.y + bar_y_offset() - cur_h;
         double cur_scroll = g_gpopup.animating ? g_gpopup.anim_scroll : g_gpopup.scroll;
-        double r = PRADIUS;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, ph, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, ph, r, 0, 0.0);
 
         if (g_gpopup.mode == GPOPUP_PREVIEW) {
             double view_x = px + MENU_PADDING;
@@ -16403,7 +16205,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                 }
 
                 if (g_gpopup.hover_idx == i) {
-                    draw_hover_row(cr, card_x, card_y, GPOPUP_PREVIEW_CARD_W, card_h, PRADIUS, MENU_HOVER_A);
+                    draw_hover_row(cr, card_x, card_y, GPOPUP_PREVIEW_CARD_W, card_h, 0, MENU_HOVER_A);
                 }
 
                 /* Preview image or placeholder */
@@ -16474,7 +16276,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                 cairo_set_line_cap(cr, CAIRO_LINE_CAP_BUTT);
                 cairo_new_path(cr);
                 rounded_rect(cr, card_x + 0.5, card_y + 0.5,
-                             GPOPUP_PREVIEW_CARD_W - 1, card_h - 1, PRADIUS - 0.5);
+                             GPOPUP_PREVIEW_CARD_W - 1, card_h - 1, 0);
                 cairo_stroke(cr);
             }
             cairo_restore(cr);
@@ -16539,10 +16341,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_cpop.x;
         double py = g_cpop.y;
         double pw = g_cpop.w;
-        double ph = g_cpop.h - PPADDING;
-        double r = PRADIUS;
+        double ph = g_cpop.h;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, ph, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, ph, r, 0, 0.0);
 
         for (int i = 0; i < g_cpop.n_items; i++) {
             double ry = py + MENU_PADDING + i * CTX_ROW_HEIGHT;
@@ -16572,10 +16374,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_tm.x;
         double py = g_tm.y;
         double pw = g_tm.w;
-        double ph = g_tm.height - PPADDING;
-        double r = PRADIUS;
+        double ph = g_tm.height;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, ph, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, ph, r, 0, 0.0);
 
         for (int i = 0; i < g_tm.n_row; i++) {
             struct tray_menu_entry *e = &g_tm.e[g_tm.row[i].e_idx];
@@ -16648,10 +16450,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_volpop.x;
         double py = g_volpop.y;
         double pw = g_volpop.w;
-        double body_h = g_volpop.h - PPADDING;
-        double r = PRADIUS;
+        double body_h = g_volpop.h;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
         int cur_tab = g_volpop.tab;
         double tabw = (pw - 2 * MENU_PADDING - 4) / 2.0;
@@ -16775,9 +16577,9 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double py = g_wspop.y;
         double pw = g_wspop.w;
         double body_h = g_wspop.h;
-        double r = PRADIUS;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
         /* Workspace buttons (bottom row) */
         for (int i = 0; i < g_ws.ws_count; i++) {
@@ -16823,10 +16625,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_calpop.x;
         double py = g_calpop.y;
         double pw = g_calpop.w;
-        double body_h = g_calpop.h - PPADDING;
-        double r = PRADIUS;
+        double body_h = g_calpop.h;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
         double inner_w = pw - MENU_PADDING * 2;
         double cell_w = inner_w / 7.0;
@@ -16854,7 +16656,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             double ax = g_calpop.hover_prev ? alx - CAL_ARROW_W / 2.0
                                             : arx - CAL_ARROW_W / 2.0;
             draw_hover_row(cr, ax, hdr_y, CAL_ARROW_W, CAL_HEADER_H,
-                           PRADIUS, MENU_HOVER_A);
+                           0, MENU_HOVER_A);
         }
 
         cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.95);
@@ -16934,16 +16736,16 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_wxpop.x;
         double py = g_wxpop.y;
         double pw = g_wxpop.w;
-        double body_h = g_wxpop.h - PPADDING;
-        double r = PRADIUS;
+        double body_h = g_wxpop.h;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
         double inner_x = px + MENU_PADDING;
         double inner_w = pw - MENU_PADDING * 2;
         double head_y = py + MENU_PADDING;
         double rows_y = head_y + WX_HEAD_H;
-        double mid_y = py + (body_h - PPADDING) / 2.0;
+        double mid_y = py + (body_h) / 2.0;
 
         if (!g_wx.have) {
             pango_layout_set_font_description(pl, wx_font());
@@ -17050,10 +16852,10 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         double px = g_npop.x;
         double py = g_npop.y;
         double pw = g_npop.w;
-        double body_h = g_npop.h - PPADDING;
-        double r = PRADIUS;
+        double body_h = g_npop.h;
+        double r = 0;
 
-        panel_begin(cr, px, py, pw, body_h, r, MENU_SHADOW_W, MENU_SHADOW_A, 1);
+        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
 
         pango_layout_set_font_description(pl, notif_font());
 
@@ -17336,15 +17138,15 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             double bx = cx - bw / 2.0;
             int by_off = bar_y_offset();
             double by = by_off - 5.0 - bh + (1.0 - ease) * 4.0; /* 5px above bar */
-            if (bx < PPADDING) bx = PPADDING;
-            if (bx + bw > g_bar.width - PPADDING) bx = g_bar.width - PPADDING - bw;
+            if (bx < 0) bx = 0;
+            if (bx + bw > g_bar.width) bx = g_bar.width - bw;
             cairo_new_path(cr);
             cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
             rounded_rect(cr, bx, by, bw, bh, 4);
             cairo_set_source_rgba(cr, 0.13, 0.13, 0.13, 0.95 * ease);
             cairo_fill_preserve(cr);
             cairo_set_source_rgba(cr, COLOR(PBCOLOR), PBALPHA * ease);
-            cairo_set_line_width(cr, PBWIDTH);
+            cairo_set_line_width(cr, 0);
             cairo_stroke(cr);
             cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), ease);
             cairo_move_to(cr, bx + pad_x, by + pad_y);
@@ -17389,20 +17191,6 @@ bar_draw(struct bar *b)
     cairo_set_source_rgba(cr, COLOR(BG_HEX), BG_A);
     cairo_rectangle(cr, 0, bar_y, w, bar_h);
     cairo_fill(cr);
-
-    {
-        double bell_sz = NOTIF_ICON_SIZE;
-        double bell_x = show_desktop_x() - TRAY_GAP - bell_sz;
-        double left = workspace_icon_x();
-        double pill_x = left - PILL_PAD_X;
-        double pill_w = (bell_x + bell_sz - left) + 2 * PILL_PAD_X;
-        double pill_y = bar_y + PILL_PAD_Y;
-        double pill_h = bar_h - 2 * PILL_PAD_Y;
-        cairo_set_source_rgba(cr, COLOR(PILL_HEX), PILL_A);
-        cairo_new_path(cr);
-        rounded_rect(cr, pill_x, pill_y, pill_w, pill_h, pill_h / 2.0);
-        cairo_fill(cr);
-    }
 
     if (wx_visible()) {
         double ww = wx_width();
@@ -17668,7 +17456,7 @@ bar_draw(struct bar *b)
 
             if (g_pointer.hover_clock) {
                 draw_hover_row(cr, clk_x - 7, bar_y + 4, clk_tw + 14,
-                               BAR_HEIGHT - 8, PRADIUS, MENU_HOVER_A);
+                               BAR_HEIGHT - 8, 0, MENU_HOVER_A);
             }
 
             cairo_set_source_rgba(cr, COLOR(FG_HEX), FG_A);
@@ -17712,23 +17500,6 @@ bar_draw(struct bar *b)
 
     cairo_surface_flush(b->cairo);
 }
-
-struct surf_commit {
-    int ready;
-    struct wl_surface *surface;
-    struct shm_pool *pool;
-    cairo_surface_t *cairo;
-    int width, height, scale;
-    /* Optional logical damage rect. Flyouts that animate only a sub-region
-     * (the side sheet, the wallpaper picker) use this so the compositor does
-     * not upload the whole full-screen buffer every frame. */
-    int damage_valid;
-    int damage_x, damage_y, damage_w, damage_h;
-    struct wl_callback **frame_cb;
-    int *frame_pending;
-    const struct wl_callback_listener *listener;
-    void *listener_data;
-};
 
 static void
 surf_commit(struct surf_commit *c)
@@ -17790,6 +17561,7 @@ bar_frame_done(void *data, struct wl_callback *cb, uint32_t time)
         b->frame_cb = NULL;
     wl_callback_destroy(cb);
     b->frame_pending = 0;
+    b->frame_since_us = 0;
     b->resize_pending = 0;
     if (b->size_dirty) {
         b->size_dirty = 0;
@@ -17814,12 +17586,8 @@ static void
 bar_anim_frame(struct bar *b)
 {
     if (!b->configured || b->frame_pending || !b->pool.buffer) return;
-    wl_surface_damage_buffer(b->surface, 0, 0, 1, 1);
-    if (b->frame_cb) wl_callback_destroy(b->frame_cb);
-    b->frame_cb = wl_surface_frame(b->surface);
-    wl_callback_add_listener(b->frame_cb, &frame_listener, b);
-    b->frame_pending = 1;
-    wl_surface_commit(b->surface);
+    surf_frame_pulse(b->surface, &b->frame_cb, &b->frame_pending,
+                     &b->frame_since_us, &frame_listener, b);
 }
 
 /* Popup surfaces (launcher menu, flyout strip) are paced by their own
@@ -17869,97 +17637,174 @@ surf_frame_recover(struct wl_callback **frame_cb, int *frame_pending,
 }
 
 
+/* ---- shared popup-surface lifecycle ------------------------------------
+ * One implementation for all three popup surfaces (flyout strip, launcher
+ * menu, on-screen keyboard); the per-surface differences live in the
+ * on_* hooks wired up in each *_surface_create() and in the commit/render
+ * functions, which stay per-surface. */
+
 static void
-menu_frame_done(void *data, struct wl_callback *cb, uint32_t time)
+popup_frame_done(void *data, struct wl_callback *cb, uint32_t time)
 {
-    struct bar *b = data;
+    struct popup_surface *ps = data;
     (void)time;
-    if (b->menu_frame_cb == cb)
-        b->menu_frame_cb = NULL;
+    if (ps->frame_cb == cb)
+        ps->frame_cb = NULL;
     wl_callback_destroy(cb);
-    b->menu_frame_pending = 0;
-    b->menu_frame_since_us = 0;
-    /* Same as fly_frame_done: let this surface's own clock tick the menu
-     * scroll animations instead of depending on the bar's 1px-damage
-     * fallback commits. */
+    ps->frame_pending = 0;
+    ps->frame_since_us = 0;
+    /* Let this surface's own clock tick the animations instead of
+     * depending on the bar's 1px-damage fallback commits. */
     anim_tick_all();
 }
 
-static const struct wl_callback_listener menu_frame_listener = {
-    .done = menu_frame_done,
+static const struct wl_callback_listener popup_frame_listener = {
+    .done = popup_frame_done,
 };
+
+static void
+popup_configure(void *data, struct xdg_popup *popup,
+                int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    struct popup_surface *ps = data;
+    (void)popup; (void)x; (void)y;
+    if (width <= 0 || height <= 0) return;
+    ps->cfg_width = (int)width;
+    ps->cfg_height = (int)height;
+}
+
+static void
+popup_popup_done(void *data, struct xdg_popup *popup)
+{
+    struct popup_surface *ps = data;
+    (void)popup;
+    /* The compositor dismissed the grab: the surface is already unmapped,
+     * so the hook skips any close animation and drops state at once. */
+    ps->dismissed = 1;
+    if (ps->on_popup_done)
+        ps->on_popup_done(ps);
+    ps->dismissed = 0;
+}
+
+static const struct xdg_popup_listener popup_popup_listener = {
+    .configure = popup_configure,
+    .popup_done = popup_popup_done,
+};
+
+static void
+popup_surface_size_alloc(struct popup_surface *ps, int width, int height)
+{
+    struct bar *b = &g_bar;
+    int scale = b->scale ? b->scale : 1;
+    int phys_w = width * scale;
+    int phys_h = height * scale;
+    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_w);
+
+    if (ps->cairo && width == ps->surf_width &&
+        height == ps->surf_height)
+        return;
+    ps->surf_width = width;
+    ps->surf_height = height;
+    if (ps->full_damage)
+        *ps->full_damage = 1;
+    if (ps->cr) { cairo_destroy(ps->cr); ps->cr = NULL; }
+    SURFACE_CLEAR(ps->cairo);
+    size_t buf_size = (size_t)stride * (size_t)phys_h;
+    if (shm_pool_ensure(&ps->pool, buf_size) < 0) {
+        ps->surf_configured = 0;
+        ps->needs_render = 0;
+        return;
+    }
+    pool_cairo_init(&ps->pool, &ps->cairo, &ps->cr,
+                    phys_w, phys_h, stride, scale);
+}
+
+static void
+popup_surface_free(struct popup_surface *ps)
+{
+    if (ps->trans)
+        transition_cancel(ps->trans);
+    if (ps->on_free)
+        ps->on_free(ps);
+    if (ps->frame_cb) { wl_callback_destroy(ps->frame_cb); ps->frame_cb = NULL; }
+    ps->frame_pending = 0;
+    ps->frame_since_us = 0;
+    SURFACE_CLEAR(ps->cairo);
+    if (ps->cr) { cairo_destroy(ps->cr); ps->cr = NULL; }
+    /* Keep the shm mapping resident for the next open (same-size reuse in
+     * popup_surface_size_alloc); only the wl_buffer goes. */
+    shm_pool_release_buffer(&ps->pool);
+    ps->surf_configured = 0;
+    ps->needs_render = 0;
+    ps->surf_width = 0;
+    ps->surf_height = 0;
+}
+
+static void
+popup_xdg_configure(void *data, struct xdg_surface *xdg_surface,
+                    uint32_t serial)
+{
+    struct popup_surface *ps = data;
+    xdg_surface_ack_configure(xdg_surface, serial);
+    if (!ps->popup) return;
+    if (ps->cfg_width <= 0 || ps->cfg_height <= 0) return;
+    popup_surface_size_alloc(ps, ps->cfg_width, ps->cfg_height);
+    ps->surf_configured = 1;
+    ps->needs_render = 1;
+    if (ps->on_xdg_configure)
+        ps->on_xdg_configure(ps);
+}
+
+static const struct xdg_surface_listener popup_xdg_surface_listener = {
+    .configure = popup_xdg_configure,
+};
+
 
 static void
 menu_commit(struct bar *b)
 {
     struct surf_commit c = {
-        .ready = b->menu_surf_configured,
-        .surface = b->menu_surface,
-        .pool = &b->menu_pool,
-        .cairo = b->menu_cairo,
-        .width = b->menu_surf_width,
-        .height = b->menu_surf_height,
+        .ready = b->menu_ps.surf_configured,
+        .surface = b->menu_ps.surface,
+        .pool = &b->menu_ps.pool,
+        .cairo = b->menu_ps.cairo,
+        .width = b->menu_ps.surf_width,
+        .height = b->menu_ps.surf_height,
         .scale = b->scale,
-        .frame_cb = &b->menu_frame_cb,
-        .frame_pending = &b->menu_frame_pending,
-        .listener = &menu_frame_listener,
-        .listener_data = b,
+        .frame_cb = &b->menu_ps.frame_cb,
+        .frame_pending = &b->menu_ps.frame_pending,
+        .listener = &popup_frame_listener,
+        .listener_data = &b->menu_ps,
     };
 
     /* Everything the menu draws -- panel, context popup, power tooltip --
-     * lives within the panel's x-range (MENU_MARGIN_L .. +mw); the rest of
+     * lives within the panel's x-range (0 .. +mw); the rest of
      * the full-width surface is transparent and redrawn identically.
      * Limiting damage to that range keeps the compositor from re-uploading
      * the whole output-width buffer every frame (e.g. throughout the
      * ease-in). Vertical travel during the transition spans the full
      * height, so y stays fully damaged. */
-    if (!g_menu_full_damage && b->menu_surf_width > 0 &&
-        b->menu_surf_height > 0) {
-        int mw = MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP;
-        int x0 = MENU_MARGIN_L - MENU_SHADOW_W - 2;
-        int x1 = MENU_MARGIN_L + mw + MENU_SHADOW_W + 2;
+    if (!g_menu_full_damage && b->menu_ps.surf_width > 0 &&
+        b->menu_ps.surf_height > 0) {
+        int mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+        int x0 = -2;        /* panel starts at the left edge, no shadow */
+        int x1 = mw + 2;
         if (x0 < 0) x0 = 0;
-        if (x1 > b->menu_surf_width) x1 = b->menu_surf_width;
+        if (x1 > b->menu_ps.surf_width) x1 = b->menu_ps.surf_width;
         if (x1 > x0) {
             c.damage_valid = 1;
             c.damage_x = x0;
             c.damage_y = 0;
             c.damage_w = x1 - x0;
-            c.damage_h = b->menu_surf_height;
+            c.damage_h = b->menu_ps.surf_height;
         }
     }
     if (!c.damage_valid)
         g_menu_full_damage = 0;
 
     surf_commit(&c);
-    if (b->menu_frame_pending)
-        b->menu_frame_since_us = g_get_monotonic_time();
-}
-
-static void
-menu_surface_size_alloc(struct bar *b, int width, int height)
-{
-    int scale = b->scale ? b->scale : 1;
-    int phys_w = width * scale;
-    int phys_h = height * scale;
-    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_w);
-
-    if (b->menu_cairo && width == b->menu_surf_width &&
-        height == b->menu_surf_height)
-        return;
-    b->menu_surf_width = width;
-    b->menu_surf_height = height;
-    g_menu_full_damage = 1;
-    if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
-    SURFACE_CLEAR(b->menu_cairo);
-    size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_ensure(&b->menu_pool, buf_size) < 0) {
-        b->menu_surf_configured = 0;
-        b->menu_needs_render = 0;
-        return;
-    }
-    pool_cairo_init(&b->menu_pool, &b->menu_cairo, &b->menu_cr,
-                    phys_w, phys_h, stride, scale);
+    if (b->menu_ps.frame_pending)
+        b->menu_ps.frame_since_us = g_get_monotonic_time();
 }
 
 /* Build a positioner that puts a bar popup directly above the bar, spanning its
@@ -17985,66 +17830,32 @@ bar_popup_positioner(struct bar *b, int width, int height)
 
 static void menu_surface_destroy(struct bar *b);
 
-static void
-menu_popup_configure(void *data, struct xdg_popup *popup,
-                     int32_t x, int32_t y, int32_t width, int32_t height)
-{
-    (void)data; (void)popup; (void)x; (void)y;
-    struct bar *b = &g_bar;
-    if (width <= 0 || height <= 0) return;
-    b->menu_cfg_width = (int)width;
-    b->menu_cfg_height = (int)height;
-}
+
 
 static void
-menu_popup_repositioned(void *data, struct xdg_popup *popup, uint32_t token)
+menu_on_popup_done(struct popup_surface *ps)
 {
-    (void)data; (void)popup; (void)token;
-}
-
-static void
-menu_popup_done(void *data, struct xdg_popup *popup)
-{
-    (void)data; (void)popup;
     struct bar *b = &g_bar;
+    (void)ps;
     /* The compositor dismissed the grab: the surface is already unmapped, so
      * skip the close animation and drop the menu state at once. */
-    b->menu_dismissed = 1;
     if (b->menu_open)
         menu_close(b);
     else
         menu_surface_destroy(b);
-    b->menu_dismissed = 0;
 }
-
-static const struct xdg_popup_listener menu_popup_listener = {
-    .configure = menu_popup_configure,
-    .popup_done = menu_popup_done,
-    .repositioned = menu_popup_repositioned,
-};
 
 static void
-menu_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
-                           uint32_t serial)
+menu_on_xdg_configure(struct popup_surface *ps)
 {
-    (void)data;
-    xdg_surface_ack_configure(xdg_surface, serial);
     struct bar *b = &g_bar;
-    if (!b->menu_popup) return;
-    if (b->menu_cfg_width <= 0 || b->menu_cfg_height <= 0) return;
-    menu_surface_size_alloc(b, b->menu_cfg_width, b->menu_cfg_height);
-    b->menu_surf_configured = 1;
-    b->menu_needs_render = 1;
+    (void)ps;
     if (g_menu_trans.pending_open) {
         g_menu_trans.pending_open = 0;
-        transition_begin_open(&g_menu_trans, (double)b->menu_cfg_height,
-                              &b->menu_needs_render);
+        transition_begin_open(&g_menu_trans, (double)b->menu_ps.cfg_height,
+                              &b->menu_ps.needs_render);
     }
 }
-
-static const struct xdg_surface_listener menu_xdg_surface_listener = {
-    .configure = menu_xdg_surface_configure,
-};
 
 static void hover_delay_clear(struct hover_delay *d);
 
@@ -18055,31 +17866,20 @@ menu_hover_reset(void)
     g_pointer.hover_mid_pinned_idx = -1;
     g_pmenu.hover = -1;
     hover_delay_clear(&g_pmenu.tip);
-    g_sys.ctrl_hover = -1;
 }
 
 static void
 menu_surface_free(struct bar *b)
 {
-    transition_cancel(&g_menu_trans);
-    if (b->menu_frame_cb) { wl_callback_destroy(b->menu_frame_cb); b->menu_frame_cb = NULL; }
-    b->menu_frame_pending = 0;
-    b->menu_frame_since_us = 0;
-    SURFACE_CLEAR(b->menu_cairo);
-    if (b->menu_cr) { cairo_destroy(b->menu_cr); b->menu_cr = NULL; }
-    /* Keep the shm mapping resident for the next open (same-size
-     * reuse in menu_surface_size_alloc); only the wl_buffer goes. */
-    shm_pool_release_buffer(&b->menu_pool);
-    b->menu_surf_configured = 0;
-    b->menu_needs_render = 0;
+    popup_surface_free(&b->menu_ps);
 }
 
 static void
 menu_surface_render(struct bar *b)
 {
-    if (!b->menu_surf_configured || !b->menu_cr) return;
+    if (!b->menu_ps.surf_configured || !b->menu_ps.cr) return;
 
-    cairo_t *cr = b->menu_cr;
+    cairo_t *cr = b->menu_ps.cr;
     transition_capture_pending(&g_menu_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -18088,14 +17888,14 @@ menu_surface_render(struct bar *b)
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     if (transition_draw_snapshot(cr, &g_menu_trans)) {
-        cairo_surface_flush(b->menu_cairo);
+        cairo_surface_flush(b->menu_ps.cairo);
         menu_commit(b);
         return;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
-        cairo_surface_flush(b->menu_cairo);
+        cairo_surface_flush(b->menu_ps.cairo);
         menu_commit(b);
         return;
     }
@@ -18107,62 +17907,66 @@ menu_surface_render(struct bar *b)
 
     g_object_unref(pl);
 
-    cairo_surface_flush(b->menu_cairo);
+    cairo_surface_flush(b->menu_ps.cairo);
     menu_commit(b);
 }
 
 static void
 menu_surface_create(struct bar *b)
 {
-    if (b->menu_popup) return;
+    b->menu_ps.trans = &g_menu_trans;
+    b->menu_ps.full_damage = &g_menu_full_damage;
+    b->menu_ps.on_xdg_configure = menu_on_xdg_configure;
+    b->menu_ps.on_popup_done = menu_on_popup_done;
+    if (b->menu_ps.popup) return;
     if (!g_wl.compositor || !g_wl.xdg_wm_base || !b->layer_surface) return;
     if (b->width <= 0 || b->menu_height <= 0) return;
 
     struct wl_surface *surf = wl_compositor_create_surface(g_wl.compositor);
     if (!surf) return;
-    b->menu_surface = surf;
+    b->menu_ps.surface = surf;
 
-    b->menu_xdg_surface =
+    b->menu_ps.xdg_surface =
         xdg_wm_base_get_xdg_surface(g_wl.xdg_wm_base, surf);
-    if (!b->menu_xdg_surface) { menu_surface_destroy(b); return; }
-    xdg_surface_add_listener(b->menu_xdg_surface,
-                             &menu_xdg_surface_listener, NULL);
+    if (!b->menu_ps.xdg_surface) { menu_surface_destroy(b); return; }
+    xdg_surface_add_listener(b->menu_ps.xdg_surface,
+                             &popup_xdg_surface_listener, &b->menu_ps);
 
     struct xdg_positioner *pos =
         bar_popup_positioner(b, b->width, b->menu_height);
     if (!pos) { menu_surface_destroy(b); return; }
-    b->menu_popup = xdg_surface_get_popup(b->menu_xdg_surface, NULL, pos);
+    b->menu_ps.popup = xdg_surface_get_popup(b->menu_ps.xdg_surface, NULL, pos);
     xdg_positioner_destroy(pos);
-    if (!b->menu_popup) { menu_surface_destroy(b); return; }
-    xdg_popup_add_listener(b->menu_popup, &menu_popup_listener, NULL);
+    if (!b->menu_ps.popup) { menu_surface_destroy(b); return; }
+    xdg_popup_add_listener(b->menu_ps.popup, &popup_popup_listener, &b->menu_ps);
 
     /* The popup has to be adopted by the bar before its initial commit. The
      * grab gives the menu the same click-away dismissal as the flyouts; the
      * serial may be 0 when the menu is opened from the control socket. */
-    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->menu_popup);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->menu_ps.popup);
     /* A grab with serial 0 (menu opened from the control socket before any
      * pointer event) is rejected by compositors and dismisses the popup
      * instantly; the flyout path already guards this. */
     if (g_wl.seat && g_pointer.last_serial)
-        xdg_popup_grab(b->menu_popup, g_wl.seat, g_pointer.last_serial);
+        xdg_popup_grab(b->menu_ps.popup, g_wl.seat, g_pointer.last_serial);
 
     /* Keep the transparent full-width remainder click-through so a press there
      * dismisses the grab instead of being swallowed by the popup. */
     struct wl_region *region = wl_compositor_create_region(g_wl.compositor);
     if (region) {
         wl_region_add(region, 0, 0,
-                      MENU_MARGIN_L + MENU_WIDTH + POWER_COL_W + SYS_COL_W + MENU_MID_GAP,
+                      MENU_WIDTH + POWER_COL_W + MENU_MID_GAP,
                       b->menu_height);
         wl_surface_set_input_region(surf, region);
         wl_region_destroy(region);
     }
 
-    b->menu_req_width = b->width;
-    b->menu_req_height = b->menu_height;
-    b->menu_cfg_width = b->width;
-    b->menu_cfg_height = b->menu_height;
-    b->menu_surf_configured = 0;
-    b->menu_reposition_token = 0;
+    b->menu_ps.req_width = b->width;
+    b->menu_ps.req_height = b->menu_height;
+    b->menu_ps.cfg_width = b->width;
+    b->menu_ps.cfg_height = b->menu_height;
+    b->menu_ps.surf_configured = 0;
+    b->menu_ps.reposition_token = 0;
     wl_surface_commit(surf);
     /* The configure that follows is what kicks off the ease-in. */
     g_menu_trans.pending_open = 1;
@@ -18171,46 +17975,46 @@ menu_surface_create(struct bar *b)
 static void
 menu_surface_destroy(struct bar *b)
 {
-    if (!b->menu_popup && !b->menu_xdg_surface && !b->menu_surface) return;
+    if (!b->menu_ps.popup && !b->menu_ps.xdg_surface && !b->menu_ps.surface) return;
     transition_cancel(&g_menu_trans);
-    if (b->menu_popup) {
-        xdg_popup_destroy(b->menu_popup);
-        b->menu_popup = NULL;
+    if (b->menu_ps.popup) {
+        xdg_popup_destroy(b->menu_ps.popup);
+        b->menu_ps.popup = NULL;
     }
-    if (b->menu_xdg_surface) {
-        xdg_surface_destroy(b->menu_xdg_surface);
-        b->menu_xdg_surface = NULL;
+    if (b->menu_ps.xdg_surface) {
+        xdg_surface_destroy(b->menu_ps.xdg_surface);
+        b->menu_ps.xdg_surface = NULL;
     }
-    if (b->menu_surface) wl_surface_destroy(b->menu_surface);
-    b->menu_surface = NULL;
-    b->menu_req_width = 0;
-    b->menu_req_height = 0;
-    b->menu_cfg_width = 0;
-    b->menu_cfg_height = 0;
+    if (b->menu_ps.surface) wl_surface_destroy(b->menu_ps.surface);
+    b->menu_ps.surface = NULL;
+    b->menu_ps.req_width = 0;
+    b->menu_ps.req_height = 0;
+    b->menu_ps.cfg_width = 0;
+    b->menu_ps.cfg_height = 0;
     menu_surface_free(b);
 }
 
 static void
 menu_update_size(struct bar *b)
 {
-    if (!b->configured || !b->menu_popup) return;
+    if (!b->configured || !b->menu_ps.popup) return;
     int w = b->width;
     int h = b->menu_height;
     if (w <= 0 || h <= 0) return;
 
-    if (b->menu_req_width != w || b->menu_req_height != h) {
-        if (xdg_popup_get_version(b->menu_popup) >=
+    if (b->menu_ps.req_width != w || b->menu_ps.req_height != h) {
+        if (xdg_popup_get_version(b->menu_ps.popup) >=
             XDG_POPUP_REPOSITION_SINCE_VERSION) {
             struct xdg_positioner *pos = bar_popup_positioner(b, w, h);
             if (pos) {
-                xdg_popup_reposition(b->menu_popup, pos, ++b->menu_reposition_token);
+                xdg_popup_reposition(b->menu_ps.popup, pos, ++b->menu_ps.reposition_token);
                 xdg_positioner_destroy(pos);
-                b->menu_req_width = w;
-                b->menu_req_height = h;
+                b->menu_ps.req_width = w;
+                b->menu_ps.req_height = h;
             }
         }
     } else {
-        b->menu_needs_render = 1;
+        b->menu_ps.needs_render = 1;
     }
 }
 
@@ -18227,28 +18031,6 @@ menu_close_done(void)
  * flyouts is open. Mirrors the menu surface's lifecycle.
  * ------------------------------------------------------------------------- */
 
-static void
-fly_frame_done(void *data, struct wl_callback *cb, uint32_t time)
-{
-    struct bar *b = data;
-    (void)time;
-    if (b->fly_frame_cb == cb)
-        b->fly_frame_cb = NULL;
-    wl_callback_destroy(cb);
-    b->fly_frame_pending = 0;
-    b->fly_frame_since_us = 0;
-    /* Tick animations from this surface's own presentation clock. The
-     * flyout scrolls/transitions live here, so they must not wait on the
-     * bar's frame callback (kept alive only by bar_anim_frame's 1px-damage
-     * commits): alternating between the two surfaces' callbacks made the
-     * scroll steps land irregularly. All anim ticks are time-based, so a
-     * second tick from the bar callback in the same vsync advances by ~0. */
-    anim_tick_all();
-}
-
-static const struct wl_callback_listener fly_frame_listener = {
-    .done = fly_frame_done,
-};
 
 /* Grow a damage union by one rect. */
 static void
@@ -18266,17 +18048,17 @@ static void
 fly_commit(struct bar *b)
 {
     struct surf_commit c = {
-        .ready = b->fly_surf_configured,
-        .surface = b->fly_surface,
-        .pool = &b->fly_pool,
-        .cairo = b->fly_cairo,
-        .width = b->fly_surf_width,
-        .height = b->fly_surf_height,
+        .ready = b->fly_ps.surf_configured,
+        .surface = b->fly_ps.surface,
+        .pool = &b->fly_ps.pool,
+        .cairo = b->fly_ps.cairo,
+        .width = b->fly_ps.surf_width,
+        .height = b->fly_ps.surf_height,
         .scale = b->scale,
-        .frame_cb = &b->fly_frame_cb,
-        .frame_pending = &b->fly_frame_pending,
-        .listener = &fly_frame_listener,
-        .listener_data = b,
+        .frame_cb = &b->fly_ps.frame_cb,
+        .frame_pending = &b->fly_ps.frame_pending,
+        .listener = &popup_frame_listener,
+        .listener_data = &b->fly_ps,
     };
 
     /* While a single panel slides within the strip, only that panel's travel
@@ -18289,7 +18071,7 @@ fly_commit(struct bar *b)
          * left edge to the surface edge is part of the travel region. */
         x0 = fmin(x0, g_npop.x);
         y0 = fmin(y0, g_npop.y);
-        x1 = fmax(x1, b->fly_surf_width);
+        x1 = fmax(x1, b->fly_ps.surf_width);
         y1 = fmax(y1, g_npop.y + g_npop.h);
         partial = 1;
     }
@@ -18297,7 +18079,7 @@ fly_commit(struct bar *b)
         x0 = fmin(x0, g_wlp.x);
         y0 = fmin(y0, g_wlp.y);
         x1 = fmax(x1, g_wlp.x + g_wlp.w);
-        y1 = fmax(y1, b->fly_surf_height);
+        y1 = fmax(y1, b->fly_ps.surf_height);
         partial = 1;
     }
     /* Pure scrolling (no slide transition running) only moves pixels inside
@@ -18316,7 +18098,7 @@ fly_commit(struct bar *b)
             partial = 1;
         }
         if (g_wlp.open && g_wlp.anim_src) {
-            double body_h = g_wlp.h - PPADDING;
+            double body_h = g_wlp.h;
             x0 = fmin(x0, g_wlp.x);
             y0 = fmin(y0, g_wlp.y);
             x1 = fmax(x1, g_wlp.x + g_wlp.w);
@@ -18336,10 +18118,10 @@ fly_commit(struct bar *b)
      * deferred its open during the ease has already set the incoming
      * panel's open flag, but the pixels moving are the outgoing
      * snapshot's, outside that rect). Heights use the full panel h
-     * (a superset of the PPADDING-trimmed body actually drawn). */
+     * (a superset of the body actually drawn). */
     if (!partial && !popup_ease_out_active() && !g_gpopup.animating &&
         !g_bar_app_tip.shown) {
-        double surf_b = (double)b->fly_surf_height;
+        double surf_b = (double)b->fly_ps.surf_height;
         double pb;
         if (g_gpopup.open) {
             /* g_gpopup.y is a 0 sentinel: the panel bottom-anchors at draw
@@ -18400,8 +18182,8 @@ fly_commit(struct bar *b)
     if (partial) {
         x0 = fmax(0.0, floor(x0) - 2.0);
         y0 = fmax(0.0, floor(y0) - 2.0);
-        x1 = fmin((double)b->fly_surf_width, ceil(x1) + 2.0);
-        y1 = fmin((double)b->fly_surf_height, ceil(y1) + 2.0);
+        x1 = fmin((double)b->fly_ps.surf_width, ceil(x1) + 2.0);
+        y1 = fmin((double)b->fly_ps.surf_height, ceil(y1) + 2.0);
         if (!g_fly_full_damage && x1 > x0 && y1 > y0) {
             c.damage_valid = 1;
             c.damage_x = (int)x0;
@@ -18414,97 +18196,38 @@ fly_commit(struct bar *b)
         g_fly_full_damage = 0;
 
     surf_commit(&c);
-    if (b->fly_frame_pending)
-        b->fly_frame_since_us = g_get_monotonic_time();
-}
-
-static void
-flyout_surface_size_alloc(struct bar *b, int width, int height)
-{
-    int scale = b->scale ? b->scale : 1;
-    int phys_w = width * scale;
-    int phys_h = height * scale;
-    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_w);
-
-    if (b->fly_cairo && width == b->fly_surf_width &&
-        height == b->fly_surf_height)
-        return;
-    b->fly_surf_width = width;
-    b->fly_surf_height = height;
-    g_fly_full_damage = 1;
-    if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
-    SURFACE_CLEAR(b->fly_cairo);
-    size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_ensure(&b->fly_pool, buf_size) < 0) {
-        b->fly_surf_configured = 0;
-        b->fly_needs_render = 0;
-        return;
-    }
-    pool_cairo_init(&b->fly_pool, &b->fly_cairo, &b->fly_cr,
-                    phys_w, phys_h, stride, scale);
+    if (b->fly_ps.frame_pending)
+        b->fly_ps.frame_since_us = g_get_monotonic_time();
 }
 
 static void
 flyout_surface_free(struct bar *b)
 {
-    transition_cancel(&g_fly_trans);
-    if (b->fly_frame_cb) { wl_callback_destroy(b->fly_frame_cb); b->fly_frame_cb = NULL; }
-    b->fly_frame_pending = 0;
-    b->fly_frame_since_us = 0;
-    SURFACE_CLEAR(b->fly_cairo);
-    if (b->fly_cr) { cairo_destroy(b->fly_cr); b->fly_cr = NULL; }
-    /* Keep the shm mapping resident for the next open (same-size
-     * reuse in flyout_surface_size_alloc); only the wl_buffer goes. */
-    shm_pool_release_buffer(&b->fly_pool);
-    b->fly_surf_configured = 0;
-    b->fly_needs_render = 0;
-    b->fly_surf_width = 0;
-    b->fly_surf_height = 0;
+    popup_surface_free(&b->fly_ps);
 }
 
 static void flyout_surface_destroy(struct bar *b);
 
-static void
-flyout_popup_configure(void *data, struct xdg_popup *popup,
-                       int32_t x, int32_t y, int32_t width, int32_t height)
-{
-    (void)data; (void)popup; (void)x; (void)y;
-    struct bar *b = &g_bar;
-    if (width <= 0 || height <= 0) return;
-    b->fly_cfg_width = (int)width;
-    b->fly_cfg_height = (int)height;
-}
+
 
 static void
-flyout_popup_repositioned(void *data, struct xdg_popup *popup, uint32_t token)
+flyout_on_popup_done(struct popup_surface *ps)
 {
-    (void)data; (void)popup; (void)token;
-}
-
-static void
-flyout_popup_done(void *data, struct xdg_popup *popup)
-{
-    (void)data; (void)popup;
     struct bar *b = &g_bar;
     /* A tooltip-only no-grab popup should never get a done event in normal
      * flow, but if the compositor dismisses it, just tear it down. */
-    if (bar_app_tip_popup_h() > 0 &&
-        !g_gpopup.open && !g_cpop.open && !g_volpop.open &&
-        !g_tm.open && !g_wspop.open && !g_npop.open &&
-        !g_calpop.open && !g_wlp.open && !g_wxpop.open) {
-        if (b->fly_popup)
+    if (flyout_tip_only()) {
+        if (b->fly_ps.popup)
             flyout_surface_destroy(b);
         return;
     }
     /* The compositor dismissed the grab: the surface is already unmapped, so
      * skip the close animation and drop every flyout's state at once. */
     int resume_osk = g_osk.suspended;
-    b->fly_dismissed = 1;
     /* Dismissing a normal flyout must leave the keyboard alone; only the
      * wallpaper picker suspended it, and that one brings it back on close. */
     close_sibling_popups_keep_osk();
-    b->fly_dismissed = 0;
-    if (b->fly_popup)
+    if (b->fly_ps.popup)
         flyout_surface_destroy(b);
     if (resume_osk) {
         g_osk.suspended = 0;
@@ -18512,24 +18235,11 @@ flyout_popup_done(void *data, struct xdg_popup *popup)
     }
 }
 
-static const struct xdg_popup_listener flyout_popup_listener = {
-    .configure = flyout_popup_configure,
-    .popup_done = flyout_popup_done,
-    .repositioned = flyout_popup_repositioned,
-};
-
 static void
-flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
-                             uint32_t serial)
+flyout_on_xdg_configure(struct popup_surface *ps)
 {
-    (void)data;
-    xdg_surface_ack_configure(xdg_surface, serial);
     struct bar *b = &g_bar;
-    if (!b->fly_popup) return;
-    if (b->fly_cfg_width <= 0 || b->fly_cfg_height <= 0) return;
-    flyout_surface_size_alloc(b, b->fly_cfg_width, b->fly_cfg_height);
-    b->fly_surf_configured = 1;
-    b->fly_needs_render = 1;
+    (void)ps;
     /* Panels anchor against the surface height, which a recreate or a
      * width reposition may just have changed: recompute their y now so the
      * first frame at the new size is already bottom-anchored correctly. */
@@ -18549,8 +18259,8 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
              * from behind the bar, however tall the surface is. */
             int pd = flyout_other_height();
             transition_begin_open(&g_fly_trans,
-                                  pd > 0 ? (double)pd : (double)b->fly_cfg_height,
-                                  &b->fly_needs_render);
+                                  pd > 0 ? (double)pd : (double)b->fly_ps.cfg_height,
+                                  &b->fly_ps.needs_render);
         }
     } else if (g_npop_slide_pending) {
         /* Freshly created strip for the notification sheet: start the slide
@@ -18560,16 +18270,12 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
     }
 }
 
-static const struct xdg_surface_listener flyout_xdg_surface_listener = {
-    .configure = flyout_xdg_surface_configure,
-};
-
 static void
 flyout_surface_render(struct bar *b)
 {
-    if (!b->fly_surf_configured || !b->fly_cr) return;
+    if (!b->fly_ps.surf_configured || !b->fly_ps.cr) return;
 
-    cairo_t *cr = b->fly_cr;
+    cairo_t *cr = b->fly_ps.cr;
     transition_capture_pending(&g_fly_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -18578,14 +18284,14 @@ flyout_surface_render(struct bar *b)
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     if (transition_draw_snapshot(cr, &g_fly_trans)) {
-        cairo_surface_flush(b->fly_cairo);
+        cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
         return;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
-        cairo_surface_flush(b->fly_cairo);
+        cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
         return;
     }
@@ -18597,57 +18303,58 @@ flyout_surface_render(struct bar *b)
 
     g_object_unref(pl);
 
-    cairo_surface_flush(b->fly_cairo);
+    cairo_surface_flush(b->fly_ps.cairo);
     fly_commit(b);
 }
 
 static void
 flyout_surface_create(struct bar *b, int width, int height)
 {
-    if (b->fly_popup) return;
+    b->fly_ps.trans = &g_fly_trans;
+    b->fly_ps.full_damage = &g_fly_full_damage;
+    b->fly_ps.on_xdg_configure = flyout_on_xdg_configure;
+    b->fly_ps.on_popup_done = flyout_on_popup_done;
+    if (b->fly_ps.popup) return;
     if (!g_wl.compositor || !g_wl.xdg_wm_base || !b->layer_surface) return;
     if (width <= 0 || height <= 0) return;
 
     struct wl_surface *surf = wl_compositor_create_surface(g_wl.compositor);
     if (!surf) return;
-    b->fly_surface = surf;
+    b->fly_ps.surface = surf;
 
-    b->fly_xdg_surface =
+    b->fly_ps.xdg_surface =
         xdg_wm_base_get_xdg_surface(g_wl.xdg_wm_base, surf);
-    if (!b->fly_xdg_surface) { flyout_surface_destroy(b); return; }
-    xdg_surface_add_listener(b->fly_xdg_surface,
-                             &flyout_xdg_surface_listener, NULL);
+    if (!b->fly_ps.xdg_surface) { flyout_surface_destroy(b); return; }
+    xdg_surface_add_listener(b->fly_ps.xdg_surface,
+                             &popup_xdg_surface_listener, &b->fly_ps);
 
     /* Flyouts always hang directly off the bar, even while the keyboard is
      * open: the keyboard is its own popup, not part of the bar's height. */
     struct xdg_positioner *pos =
         bar_popup_positioner(b, width, height);
     if (!pos) { flyout_surface_destroy(b); return; }
-    b->fly_popup = xdg_surface_get_popup(b->fly_xdg_surface, NULL, pos);
+    b->fly_ps.popup = xdg_surface_get_popup(b->fly_ps.xdg_surface, NULL, pos);
     xdg_positioner_destroy(pos);
-    if (!b->fly_popup) { flyout_surface_destroy(b); return; }
-    xdg_popup_add_listener(b->fly_popup, &flyout_popup_listener, NULL);
+    if (!b->fly_ps.popup) { flyout_surface_destroy(b); return; }
+    xdg_popup_add_listener(b->fly_ps.popup, &popup_popup_listener, &b->fly_ps);
 
     /* The popup has to be adopted by the bar before its initial commit, and
      * the grab has to come after the parent is assigned: some compositors
      * reject a grab that arrives before get_popup(). */
-    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->fly_popup);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->fly_ps.popup);
     {
-        int tip_only = bar_app_tip_popup_h() > 0 &&
-                       !g_gpopup.open && !g_cpop.open && !g_volpop.open &&
-                       !g_tm.open && !g_wspop.open && !g_npop.open &&
-                       !g_calpop.open && !g_wlp.open && !g_wxpop.open;
-        b->fly_grabbed = !tip_only;
+        int tip_only = flyout_tip_only();
+        b->fly_ps.grabbed = !tip_only;
         if (!tip_only && g_pointer.last_serial && g_wl.seat)
-            xdg_popup_grab(b->fly_popup, g_wl.seat, g_pointer.last_serial);
+            xdg_popup_grab(b->fly_ps.popup, g_wl.seat, g_pointer.last_serial);
     }
 
-    b->fly_req_width = width;
-    b->fly_req_height = height;
-    b->fly_cfg_width = width;
-    b->fly_cfg_height = height;
-    b->fly_surf_configured = 0;
-    b->fly_reposition_token = 0;
+    b->fly_ps.req_width = width;
+    b->fly_ps.req_height = height;
+    b->fly_ps.cfg_width = width;
+    b->fly_ps.cfg_height = height;
+    b->fly_ps.surf_configured = 0;
+    b->fly_ps.reposition_token = 0;
     wl_surface_commit(surf);
     /* The configure that follows is what kicks off the ease-in. */
     g_fly_trans.pending_open = 1;
@@ -18656,7 +18363,7 @@ flyout_surface_create(struct bar *b, int width, int height)
 static void
 flyout_surface_destroy(struct bar *b)
 {
-    if (!b->fly_popup && !b->fly_xdg_surface && !b->fly_surface) return;
+    if (!b->fly_ps.popup && !b->fly_ps.xdg_surface && !b->fly_ps.surface) return;
     transition_cancel(&g_fly_trans);
     transition_cancel(&g_wlp_trans);
     if (g_wlp.closing) {
@@ -18671,21 +18378,21 @@ flyout_surface_destroy(struct bar *b)
         }
         /* Thumbnails stay resident (see wlp_finish_close). */
     }
-    if (b->fly_popup) {
-        xdg_popup_destroy(b->fly_popup);
-        b->fly_popup = NULL;
+    if (b->fly_ps.popup) {
+        xdg_popup_destroy(b->fly_ps.popup);
+        b->fly_ps.popup = NULL;
     }
-    if (b->fly_xdg_surface) {
-        xdg_surface_destroy(b->fly_xdg_surface);
-        b->fly_xdg_surface = NULL;
+    if (b->fly_ps.xdg_surface) {
+        xdg_surface_destroy(b->fly_ps.xdg_surface);
+        b->fly_ps.xdg_surface = NULL;
     }
-    if (b->fly_surface) wl_surface_destroy(b->fly_surface);
-    b->fly_surface = NULL;
-    b->fly_req_width = 0;
-    b->fly_req_height = 0;
-    b->fly_cfg_width = 0;
-    b->fly_cfg_height = 0;
-    b->fly_grabbed = 0;
+    if (b->fly_ps.surface) wl_surface_destroy(b->fly_ps.surface);
+    b->fly_ps.surface = NULL;
+    b->fly_ps.req_width = 0;
+    b->fly_ps.req_height = 0;
+    b->fly_ps.cfg_width = 0;
+    b->fly_ps.cfg_height = 0;
+    b->fly_ps.grabbed = 0;
     flyout_surface_free(b);
     /* Strip gone: if the bar was revealed over fullscreen for a flyout,
      * start hiding it again (the timer rechecks the other popups). */
@@ -18713,151 +18420,71 @@ flyout_close_done(void)
  * picker) closes it.
  * ------------------------------------------------------------------------- */
 
-static void
-osk_frame_done(void *data, struct wl_callback *cb, uint32_t time)
-{
-    struct bar *b = data;
-    (void)time;
-    if (b->osk_frame_cb == cb)
-        b->osk_frame_cb = NULL;
-    wl_callback_destroy(cb);
-    b->osk_frame_pending = 0;
-    anim_tick_all();
-}
-
-static const struct wl_callback_listener osk_frame_listener = {
-    .done = osk_frame_done,
-};
 
 static void
 osk_commit(struct bar *b)
 {
     struct surf_commit c = {
-        .ready = b->osk_surf_configured,
-        .surface = b->osk_surface,
-        .pool = &b->osk_pool,
-        .cairo = b->osk_cairo,
-        .width = b->osk_surf_width,
-        .height = b->osk_surf_height,
+        .ready = b->osk_ps.surf_configured,
+        .surface = b->osk_ps.surface,
+        .pool = &b->osk_ps.pool,
+        .cairo = b->osk_ps.cairo,
+        .width = b->osk_ps.surf_width,
+        .height = b->osk_ps.surf_height,
         .scale = b->scale,
-        .frame_cb = &b->osk_frame_cb,
-        .frame_pending = &b->osk_frame_pending,
-        .listener = &osk_frame_listener,
-        .listener_data = b,
+        .frame_cb = &b->osk_ps.frame_cb,
+        .frame_pending = &b->osk_ps.frame_pending,
+        .listener = &popup_frame_listener,
+        .listener_data = &b->osk_ps,
     };
     surf_commit(&c);
 }
 
 static void
-osk_surface_size_alloc(struct bar *b, int width, int height)
-{
-    int scale = b->scale ? b->scale : 1;
-    int phys_w = width * scale;
-    int phys_h = height * scale;
-    int stride = cairo_format_stride_for_width(CAIRO_FORMAT_ARGB32, phys_w);
-
-    if (b->osk_cairo && width == b->osk_surf_width &&
-        height == b->osk_surf_height)
-        return;
-    b->osk_surf_width = width;
-    b->osk_surf_height = height;
-    if (b->osk_cr) { cairo_destroy(b->osk_cr); b->osk_cr = NULL; }
-    SURFACE_CLEAR(b->osk_cairo);
-    size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_ensure(&b->osk_pool, buf_size) < 0) {
-        b->osk_surf_configured = 0;
-        b->osk_needs_render = 0;
-        return;
-    }
-    pool_cairo_init(&b->osk_pool, &b->osk_cairo, &b->osk_cr,
-                    phys_w, phys_h, stride, scale);
-}
-
-static void
 osk_surface_free(struct bar *b)
 {
-    transition_cancel(&g_osk_trans);
+    popup_surface_free(&b->osk_ps);
+}
+
+
+
+static void
+osk_on_free(struct popup_surface *ps)
+{
+    (void)ps;
     osk_key_release();
-    if (b->osk_frame_cb) { wl_callback_destroy(b->osk_frame_cb); b->osk_frame_cb = NULL; }
-    b->osk_frame_pending = 0;
-    SURFACE_CLEAR(b->osk_cairo);
-    if (b->osk_cr) { cairo_destroy(b->osk_cr); b->osk_cr = NULL; }
-    /* Keep the shm mapping resident for the next open (same-size
-     * reuse in osk_surface_size_alloc); only the wl_buffer goes. */
-    shm_pool_release_buffer(&b->osk_pool);
-    b->osk_surf_configured = 0;
-    b->osk_needs_render = 0;
-    b->osk_surf_width = 0;
-    b->osk_surf_height = 0;
 }
 
 static void
-osk_popup_configure(void *data, struct xdg_popup *popup,
-                    int32_t x, int32_t y, int32_t width, int32_t height)
+osk_on_popup_done(struct popup_surface *ps)
 {
-    (void)data; (void)popup; (void)x; (void)y;
-    struct bar *b = &g_bar;
-    if (width <= 0 || height <= 0) return;
-    b->osk_cfg_width = (int)width;
-    b->osk_cfg_height = (int)height;
-}
-
-static void
-osk_popup_repositioned(void *data, struct xdg_popup *popup, uint32_t token)
-{
-    (void)data; (void)popup; (void)token;
-}
-
-static void
-osk_popup_done(void *data, struct xdg_popup *popup)
-{
-    (void)data; (void)popup;
     struct bar *b = &g_bar;
     /* The compositor already unmapped the popup, so skip the close ease. */
-    b->osk_dismissed = 1;
     if (g_osk.open) {
         g_osk.open = 0;
         g_osk.hover_key = -1;
     }
     osk_surface_destroy(b);
-    b->osk_dismissed = 0;
 }
-
-static const struct xdg_popup_listener osk_popup_listener = {
-    .configure = osk_popup_configure,
-    .popup_done = osk_popup_done,
-    .repositioned = osk_popup_repositioned,
-};
 
 static void
-osk_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
-                          uint32_t serial)
+osk_on_xdg_configure(struct popup_surface *ps)
 {
-    (void)data;
-    xdg_surface_ack_configure(xdg_surface, serial);
     struct bar *b = &g_bar;
-    if (!b->osk_popup) return;
-    if (b->osk_cfg_width <= 0 || b->osk_cfg_height <= 0) return;
-    osk_surface_size_alloc(b, b->osk_cfg_width, b->osk_cfg_height);
-    b->osk_surf_configured = 1;
-    b->osk_needs_render = 1;
+    (void)ps;
     if (g_osk_trans.pending_open) {
         g_osk_trans.pending_open = 0;
-        transition_begin_open(&g_osk_trans, (double)b->osk_cfg_height,
-                              &b->osk_needs_render);
+        transition_begin_open(&g_osk_trans, (double)b->osk_ps.cfg_height,
+                              &b->osk_ps.needs_render);
     }
 }
-
-static const struct xdg_surface_listener osk_xdg_surface_listener = {
-    .configure = osk_xdg_surface_configure,
-};
 
 static void
 osk_surface_render(struct bar *b)
 {
-    if (!b->osk_surf_configured || !b->osk_cr) return;
+    if (!b->osk_ps.surf_configured || !b->osk_ps.cr) return;
 
-    cairo_t *cr = b->osk_cr;
+    cairo_t *cr = b->osk_ps.cr;
     transition_capture_pending(&g_osk_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -18866,14 +18493,14 @@ osk_surface_render(struct bar *b)
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     if (transition_draw_snapshot(cr, &g_osk_trans)) {
-        cairo_surface_flush(b->osk_cairo);
+        cairo_surface_flush(b->osk_ps.cairo);
         osk_commit(b);
         return;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
-        cairo_surface_flush(b->osk_cairo);
+        cairo_surface_flush(b->osk_ps.cairo);
         osk_commit(b);
         return;
     }
@@ -18885,22 +18512,22 @@ osk_surface_render(struct bar *b)
 
     g_object_unref(pl);
 
-    cairo_surface_flush(b->osk_cairo);
+    cairo_surface_flush(b->osk_ps.cairo);
     osk_commit(b);
 }
 
 static void
 osk_apply_input_region(struct bar *b)
 {
-    if (!b->osk_surface) return;
+    if (!b->osk_ps.surface) return;
     /* Only the keyboard panel takes input; the transparent margins around it
      * stay click-through so the desktop underneath is still reachable. */
     struct wl_region *region = wl_compositor_create_region(g_wl.compositor);
     if (!region) return;
     wl_region_add(region, (int32_t)g_osk.x, 0,
                   (int32_t)g_osk.w,
-                  (int32_t)(g_osk.h - PPADDING));
-    wl_surface_set_input_region(b->osk_surface, region);
+                  (int32_t)(g_osk.h));
+    wl_surface_set_input_region(b->osk_ps.surface, region);
     wl_region_destroy(region);
 }
 
@@ -18920,11 +18547,11 @@ osk_x_tick(void *data)
         g_osk.x = g_osk.x_target;
         g_osk.x_src = NULL;
         osk_apply_input_region(&g_bar);
-        g_bar.osk_needs_render = 1;
+        g_bar.osk_ps.needs_render = 1;
         return G_SOURCE_REMOVE;
     }
     osk_apply_input_region(&g_bar);
-    g_bar.osk_needs_render = 1;
+    g_bar.osk_ps.needs_render = 1;
     return G_SOURCE_CONTINUE;
 }
 
@@ -18940,12 +18567,12 @@ osk_x_anim_stop(void)
 static void
 osk_x_anim_start(void)
 {
-    if (!g_bar.osk_surface) return;
+    if (!g_bar.osk_ps.surface) return;
     if (fabs(g_osk.x_target - g_osk.x) < 0.5) {
         g_osk.x = g_osk.x_target;
         osk_x_anim_stop();
         osk_apply_input_region(&g_bar);
-        g_bar.osk_needs_render = 1;
+        g_bar.osk_ps.needs_render = 1;
         return;
     }
     /* Rebase from the current position so changing the destination mid-flight
@@ -18960,7 +18587,11 @@ osk_x_anim_start(void)
 static void
 osk_surface_create(struct bar *b)
 {
-    if (b->osk_popup) return;
+    b->osk_ps.trans = &g_osk_trans;
+    b->osk_ps.on_xdg_configure = osk_on_xdg_configure;
+    b->osk_ps.on_popup_done = osk_on_popup_done;
+    b->osk_ps.on_free = osk_on_free;
+    if (b->osk_ps.popup) return;
     if (!g_wl.compositor || !g_wl.xdg_wm_base || !b->layer_surface) return;
 
     osk_recalc_geometry();
@@ -18977,33 +18608,33 @@ osk_surface_create(struct bar *b)
 
     struct wl_surface *surf = wl_compositor_create_surface(g_wl.compositor);
     if (!surf) return;
-    b->osk_surface = surf;
+    b->osk_ps.surface = surf;
 
-    b->osk_xdg_surface =
+    b->osk_ps.xdg_surface =
         xdg_wm_base_get_xdg_surface(g_wl.xdg_wm_base, surf);
-    if (!b->osk_xdg_surface) { osk_surface_destroy(b); return; }
-    xdg_surface_add_listener(b->osk_xdg_surface,
-                             &osk_xdg_surface_listener, NULL);
+    if (!b->osk_ps.xdg_surface) { osk_surface_destroy(b); return; }
+    xdg_surface_add_listener(b->osk_ps.xdg_surface,
+                             &popup_xdg_surface_listener, &b->osk_ps);
 
     struct xdg_positioner *pos = bar_popup_positioner(b, w, h);
     if (!pos) { osk_surface_destroy(b); return; }
-    b->osk_popup = xdg_surface_get_popup(b->osk_xdg_surface, NULL, pos);
+    b->osk_ps.popup = xdg_surface_get_popup(b->osk_ps.xdg_surface, NULL, pos);
     xdg_positioner_destroy(pos);
-    if (!b->osk_popup) { osk_surface_destroy(b); return; }
-    xdg_popup_add_listener(b->osk_popup, &osk_popup_listener, NULL);
+    if (!b->osk_ps.popup) { osk_surface_destroy(b); return; }
+    xdg_popup_add_listener(b->osk_ps.popup, &popup_popup_listener, &b->osk_ps);
 
     /* Adopt the popup without grabbing, so the focused application keeps
      * keyboard focus while the on-screen keys are typed. */
-    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->osk_popup);
+    zwlr_layer_surface_v1_get_popup(b->layer_surface, b->osk_ps.popup);
 
     osk_apply_input_region(b);
 
-    b->osk_req_width = w;
-    b->osk_req_height = h;
-    b->osk_cfg_width = w;
-    b->osk_cfg_height = h;
-    b->osk_surf_configured = 0;
-    b->osk_reposition_token = 0;
+    b->osk_ps.req_width = w;
+    b->osk_ps.req_height = h;
+    b->osk_ps.cfg_width = w;
+    b->osk_ps.cfg_height = h;
+    b->osk_ps.surf_configured = 0;
+    b->osk_ps.reposition_token = 0;
     wl_surface_commit(surf);
     /* The configure that follows is what kicks off the ease-in. */
     g_osk_trans.pending_open = 1;
@@ -19012,23 +18643,23 @@ osk_surface_create(struct bar *b)
 static void
 osk_surface_destroy(struct bar *b)
 {
-    if (!b->osk_popup && !b->osk_xdg_surface && !b->osk_surface) return;
+    if (!b->osk_ps.popup && !b->osk_ps.xdg_surface && !b->osk_ps.surface) return;
     osk_x_anim_stop();
     transition_cancel(&g_osk_trans);
-    if (b->osk_popup) {
-        xdg_popup_destroy(b->osk_popup);
-        b->osk_popup = NULL;
+    if (b->osk_ps.popup) {
+        xdg_popup_destroy(b->osk_ps.popup);
+        b->osk_ps.popup = NULL;
     }
-    if (b->osk_xdg_surface) {
-        xdg_surface_destroy(b->osk_xdg_surface);
-        b->osk_xdg_surface = NULL;
+    if (b->osk_ps.xdg_surface) {
+        xdg_surface_destroy(b->osk_ps.xdg_surface);
+        b->osk_ps.xdg_surface = NULL;
     }
-    if (b->osk_surface) wl_surface_destroy(b->osk_surface);
-    b->osk_surface = NULL;
-    b->osk_req_width = 0;
-    b->osk_req_height = 0;
-    b->osk_cfg_width = 0;
-    b->osk_cfg_height = 0;
+    if (b->osk_ps.surface) wl_surface_destroy(b->osk_ps.surface);
+    b->osk_ps.surface = NULL;
+    b->osk_ps.req_width = 0;
+    b->osk_ps.req_height = 0;
+    b->osk_ps.cfg_width = 0;
+    b->osk_ps.cfg_height = 0;
     osk_surface_free(b);
     /* Keyboard gone: hide a bar revealed over fullscreen for it. */
     fs_hide_schedule();
@@ -19044,20 +18675,20 @@ osk_close_done(void)
 static void
 osk_surface_close(struct bar *b)
 {
-    if (!b->osk_popup && !b->osk_xdg_surface && !b->osk_surface) return;
+    if (!b->osk_ps.popup && !b->osk_ps.xdg_surface && !b->osk_ps.surface) return;
     osk_x_anim_stop();
-    if (b->osk_dismissed) {
+    if (b->osk_ps.dismissed) {
         osk_surface_destroy(b);
         return;
     }
     int animating = 0;
-    if (b->osk_popup && b->osk_surf_configured && b->osk_cairo) {
+    if (b->osk_ps.popup && b->osk_ps.surf_configured && b->osk_ps.cairo) {
         int scale = b->scale ? b->scale : 1;
-        animating = transition_begin_close(&g_osk_trans, b->osk_cairo,
-                                           b->osk_surf_width * scale,
-                                           b->osk_surf_height * scale,
-                                           scale, b->osk_surf_height,
-                                           &b->osk_needs_render,
+        animating = transition_begin_close(&g_osk_trans, b->osk_ps.cairo,
+                                           b->osk_ps.surf_width * scale,
+                                           b->osk_ps.surf_height * scale,
+                                           scale, b->osk_ps.surf_height,
+                                           &b->osk_ps.needs_render,
                                            osk_close_done);
     }
     if (!animating)
@@ -19067,7 +18698,7 @@ osk_surface_close(struct bar *b)
 static void
 osk_update_size(struct bar *b)
 {
-    if (!b->configured || !b->osk_popup) return;
+    if (!b->configured || !b->osk_ps.popup) return;
     osk_recalc_geometry();
     osk_x_anim_stop();
     g_osk.x = g_osk.x_target;
@@ -19075,19 +18706,19 @@ osk_update_size(struct bar *b)
     int h = (int)g_osk.h;
     if (w <= 0 || h <= 0) return;
 
-    if (b->osk_req_width != w || b->osk_req_height != h) {
-        if (xdg_popup_get_version(b->osk_popup) >=
+    if (b->osk_ps.req_width != w || b->osk_ps.req_height != h) {
+        if (xdg_popup_get_version(b->osk_ps.popup) >=
             XDG_POPUP_REPOSITION_SINCE_VERSION) {
             struct xdg_positioner *pos = bar_popup_positioner(b, w, h);
             if (pos) {
-                xdg_popup_reposition(b->osk_popup, pos, ++b->osk_reposition_token);
+                xdg_popup_reposition(b->osk_ps.popup, pos, ++b->osk_ps.reposition_token);
                 xdg_positioner_destroy(pos);
-                b->osk_req_width = w;
-                b->osk_req_height = h;
+                b->osk_ps.req_width = w;
+                b->osk_ps.req_height = h;
             }
         }
     } else {
-        b->osk_needs_render = 1;
+        b->osk_ps.needs_render = 1;
     }
     /* The centred panel moved with the bar width; keep its input region in
      * step even when the popup size itself did not change. */
@@ -19100,11 +18731,11 @@ osk_update_size(struct bar *b)
 static void
 osk_menu_layout_changed(void)
 {
-    if (!g_bar.osk_surface) return;
+    if (!g_bar.osk_ps.surface) return;
     osk_recalc_geometry();
     osk_x_anim_start();
     osk_apply_input_region(&g_bar);
-    g_bar.osk_needs_render = 1;
+    g_bar.osk_ps.needs_render = 1;
 }
 
 /* Does the incoming panel (needing h px) not fit the current flyout
@@ -19115,11 +18746,11 @@ osk_menu_layout_changed(void)
 static int
 flyout_needs_recreate(struct bar *b, int h)
 {
-    if (!b->fly_popup) return 0;
-    int usable = b->fly_surf_configured ? b->fly_surf_height
-                                        : b->fly_req_height;
+    if (!b->fly_ps.popup) return 0;
+    int usable = b->fly_ps.surf_configured ? b->fly_ps.surf_height
+                                        : b->fly_ps.req_height;
     if (h <= usable) return 0;
-    if (b->fly_surf_configured && b->fly_cfg_height < b->fly_req_height)
+    if (b->fly_ps.surf_configured && b->fly_ps.cfg_height < b->fly_ps.req_height)
         return 0;
     return 1;
 }
@@ -19152,8 +18783,8 @@ flyout_update_size(struct bar *b)
             create_h = h;
     }
 
-    if (b->fly_surface)
-        b->fly_needs_render = 1;
+    if (b->fly_ps.surface)
+        b->fly_ps.needs_render = 1;
 
     if (h <= 0) {
         /* Nothing is queued to open any more (e.g. the waiting panel was
@@ -19162,16 +18793,16 @@ flyout_update_size(struct bar *b)
             g_popup_queued = POPUP_QUEUED_NONE;
         /* The compositor already dismissed the grab, so there is no mapped
          * surface left to animate; tear the popup down now. */
-        if (b->fly_dismissed || g_fly_skip_close) {
+        if (b->fly_ps.dismissed || g_fly_skip_close) {
             transition_cancel(&g_fly_trans);
-            if (b->fly_popup) flyout_surface_destroy(b);
+            if (b->fly_ps.popup) flyout_surface_destroy(b);
             return;
         }
         /* Nothing should be open. If the strip is still up, ease it out and
          * tear it down at the end; otherwise there is nothing to do. */
         if (g_fly_trans.closing)
             return;
-        if (b->fly_popup && b->fly_surf_configured && b->fly_cairo) {
+        if (b->fly_ps.popup && b->fly_ps.surf_configured && b->fly_ps.cairo) {
             int scale = b->scale ? b->scale : 1;
             int horiz = g_fly_close_horizontal;
             /* Travel only the panel's own height, not the surface's: the
@@ -19180,18 +18811,18 @@ flyout_update_size(struct bar *b)
              * the panel out in a few frames and then sit empty. */
             double dist = horiz ? (g_bar.width - g_npop.x)
                                 : (double)g_fly_panel_h;
-            if (dist < 1.0) dist = b->fly_surf_height;
-            if (transition_begin_close(&g_fly_trans, b->fly_cairo,
-                                       b->fly_surf_width * scale,
-                                       b->fly_surf_height * scale,
+            if (dist < 1.0) dist = b->fly_ps.surf_height;
+            if (transition_begin_close(&g_fly_trans, b->fly_ps.cairo,
+                                       b->fly_ps.surf_width * scale,
+                                       b->fly_ps.surf_height * scale,
                                        scale, dist,
-                                       &b->fly_needs_render,
+                                       &b->fly_ps.needs_render,
                                        flyout_close_done)) {
                 g_fly_trans.horizontal = horiz;
                 return;
             }
         }
-        if (b->fly_popup) flyout_surface_destroy(b);
+        if (b->fly_ps.popup) flyout_surface_destroy(b);
         return;
     }
 
@@ -19240,37 +18871,37 @@ flyout_update_size(struct bar *b)
          * needs neither: its allocation already forces full damage and
          * its configure starts the ease.) */
         g_fly_full_damage = 1;
-        if (g_npop_slide_pending && b->fly_popup && b->fly_surf_configured)
+        if (g_npop_slide_pending && b->fly_ps.popup && b->fly_ps.surf_configured)
             notif_slide_kick();
-        else if (b->fly_popup && b->fly_surf_configured &&
+        else if (b->fly_ps.popup && b->fly_ps.surf_configured &&
                  !flyout_needs_recreate(b, h) && !g_npop_slide_pending)
             transition_begin_open(&g_fly_trans, (double)h,
-                                  &b->fly_needs_render);
+                                  &b->fly_ps.needs_render);
     }
     if (g_fly_trans.pending_open) {
         transition_cancel(&g_fly_trans);
         if (flyout_needs_recreate(b, h)) {
             flyout_surface_destroy(b);
-        } else if (b->fly_popup && !b->fly_surf_configured) {
+        } else if (b->fly_ps.popup && !b->fly_ps.surf_configured) {
             /* Fresh surface still awaiting its configure at a fitting
              * height: that configure starts the ease-in. (transition_cancel
              * above cleared pending_open; restore it for the configure.) */
             g_fly_trans.pending_open = 1;
-            b->fly_needs_render = 1;
-        } else if (b->fly_popup) {
+            b->fly_ps.needs_render = 1;
+        } else if (b->fly_ps.popup) {
             /* Fits on the existing surface: no configure is coming. The
              * notification panel starts its own horizontal slide instead of
              * the strip's vertical ease; notif_slide_kick() runs right
              * after this returns. */
             if (g_npop_slide_pending)
-                b->fly_needs_render = 1;
+                b->fly_ps.needs_render = 1;
             else
                 transition_begin_open(&g_fly_trans, (double)h,
-                                      &b->fly_needs_render);
+                                      &b->fly_ps.needs_render);
         }
     }
 
-    if (!b->fly_popup) {
+    if (!b->fly_ps.popup) {
         flyout_surface_create(b, b->width, create_h);
         /* The pointer has not moved since the click that opened this popup, so
          * its coordinates are still the anchor icon's -- on the bar, not on
@@ -19282,12 +18913,9 @@ flyout_update_size(struct bar *b)
     }
 
     {
-        int tip_only = bar_app_tip_popup_h() > 0 &&
-                       !g_gpopup.open && !g_cpop.open && !g_volpop.open &&
-                       !g_tm.open && !g_wspop.open && !g_npop.open &&
-                       !g_calpop.open && !g_wlp.open && !g_wxpop.open;
+        int tip_only = flyout_tip_only();
         int need_grab = !tip_only;
-        if (need_grab != b->fly_grabbed) {
+        if (need_grab != b->fly_ps.grabbed) {
             flyout_surface_destroy(b);
             flyout_surface_create(b, b->width, create_h);
             g_box.resize_at_ms = now_ms();
@@ -19307,21 +18935,21 @@ flyout_update_size(struct bar *b)
         g_box.resize_at_ms = now_ms();
         return;
     }
-    if (b->fly_req_width != b->width) {
-        int usable_h = b->fly_surf_configured ? b->fly_surf_height
-                                              : b->fly_req_height;
-        if (xdg_popup_get_version(b->fly_popup) >=
+    if (b->fly_ps.req_width != b->width) {
+        int usable_h = b->fly_ps.surf_configured ? b->fly_ps.surf_height
+                                              : b->fly_ps.req_height;
+        if (xdg_popup_get_version(b->fly_ps.popup) >=
             XDG_POPUP_REPOSITION_SINCE_VERSION) {
             struct xdg_positioner *pos =
                 bar_popup_positioner(b, b->width, usable_h);
             if (pos) {
-                xdg_popup_reposition(b->fly_popup, pos, ++b->fly_reposition_token);
+                xdg_popup_reposition(b->fly_ps.popup, pos, ++b->fly_ps.reposition_token);
                 xdg_positioner_destroy(pos);
-                b->fly_req_width = b->width;
+                b->fly_ps.req_width = b->width;
             }
         }
     } else {
-        b->fly_needs_render = 1;
+        b->fly_ps.needs_render = 1;
     }
 }
 
@@ -19356,10 +18984,6 @@ bar_render(struct bar *b)
                 else
                     art_download_start(art, cache);
             }
-        }
-        {
-            const char *hov = getenv("JTLAB_HOVER");
-            if (hov) g_sys.ctrl_hover = atoi(hov);
         }
         {
             const char *s = getenv("JTLAB_SEARCH");
@@ -19398,7 +19022,7 @@ bar_render(struct bar *b)
             const char *ctx = getenv("JTLAB_CTX");
             if (ctx && b->menu_open) {
                 int app = 0;
-                double cx = MENU_MARGIN_L + POWER_COL_W + 40;
+                double cx = POWER_COL_W + 40;
                 double cy = 60;
                 if (sscanf(ctx, "%d,%lf,%lf", &app, &cx, &cy) >= 1)
                     ctx_open(app, cx, cy);
@@ -19408,8 +19032,8 @@ bar_render(struct bar *b)
         if (b->menu_open) {
             menu_surface_create(b);
             menu_surface_size_alloc(b, b->width, b->menu_height);
-            b->menu_surf_configured = 1;
-            b->menu_needs_render = 1;
+            b->menu_ps.surf_configured = 1;
+            b->menu_ps.needs_render = 1;
             menu_surface_render(&g_bar);
         }
     }
@@ -19438,19 +19062,19 @@ bar_render(struct bar *b)
             fwrite(b->pool.data, 1, (size_t)stride * ph, f);
             fclose(f);
         }
-        if (b->menu_open && b->menu_cairo) {
+        if (b->menu_open && b->menu_ps.cairo) {
             char menu_dump[1024];
             snprintf(menu_dump, sizeof(menu_dump), "%s.menu", dump);
             int mscale = b->scale ? b->scale : 1;
-            int mpw = b->menu_surf_width * mscale;
-            int mph = b->menu_surf_height * mscale;
-            int mstride = cairo_image_surface_get_stride(b->menu_cairo);
+            int mpw = b->menu_ps.surf_width * mscale;
+            int mph = b->menu_ps.surf_height * mscale;
+            int mstride = cairo_image_surface_get_stride(b->menu_ps.cairo);
             FILE *mf = fopen(menu_dump, "wb");
             if (mf) {
                 fwrite(&mpw, sizeof(int), 1, mf);
                 fwrite(&mph, sizeof(int), 1, mf);
                 fwrite(&mstride, sizeof(int), 1, mf);
-                fwrite(b->menu_pool.data, 1, (size_t)mstride * mph, mf);
+                fwrite(b->menu_ps.pool.data, 1, (size_t)mstride * mph, mf);
                 fclose(mf);
             }
         }
@@ -19528,7 +19152,7 @@ menu_close(struct bar *b)
 
     /* The compositor already dismissed the grab, so there is no mapped
      * surface left to animate; tear the popup down now. */
-    if (b->menu_dismissed) {
+    if (b->menu_ps.dismissed) {
         menu_surface_destroy(b);
         bar_update_size(b);
         fs_hide_schedule();    /* bar revealed for the menu: hide it again */
@@ -19536,13 +19160,13 @@ menu_close(struct bar *b)
     }
 
     int animating = 0;
-    if (b->menu_popup && b->menu_surf_configured && b->menu_cairo) {
+    if (b->menu_ps.popup && b->menu_ps.surf_configured && b->menu_ps.cairo) {
         int scale = b->scale ? b->scale : 1;
-        animating = transition_begin_close(&g_menu_trans, b->menu_cairo,
-                                           b->menu_surf_width * scale,
-                                           b->menu_surf_height * scale,
-                                           scale, b->menu_surf_height,
-                                           &b->menu_needs_render,
+        animating = transition_begin_close(&g_menu_trans, b->menu_ps.cairo,
+                                           b->menu_ps.surf_width * scale,
+                                           b->menu_ps.surf_height * scale,
+                                           scale, b->menu_ps.surf_height,
+                                           &b->menu_ps.needs_render,
                                            menu_close_done);
     }
     if (!animating)
@@ -19653,7 +19277,6 @@ menu_open(struct bar *b)
     b->menu_open = 1;
     menu_hover_reset();
     osk_menu_layout_changed();
-    sys_stats_refresh();
     /* Launched over a fullscreen window (e.g. the keybind toggle, with no
      * bottom-edge hover first): bring the full bar up on OVERLAY with the
      * menu instead of leaving it hidden under the fullscreen app. */
@@ -19663,7 +19286,7 @@ menu_open(struct bar *b)
     /* If the popup survived the cancel, reposition it to the new height;
      * menu_surface_create() early-returns when it exists. */
     menu_update_size(b);
-    b->menu_needs_render = 1;
+    b->menu_ps.needs_render = 1;
     bar_update_size(b);
 }
 
@@ -19680,9 +19303,9 @@ static int
 menu_power_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return -1;
-    double mx = MENU_MARGIN_L;
+    double mx = 0;
     double my = 0;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mh_body = g_bar.menu_height;
     double settings_y = my + menu_settings_row_base();
     if (in_rect(px, py, mx, settings_y, POWER_COL_W, POWER_ROW_H))
         return POWER_SETTINGS_IDX;
@@ -19764,8 +19387,8 @@ bar_y_offset(void)
      * over a taller surface left by its predecessor still lands flush
      * above the bar instead of floating at the surface's top. A top inset
      * would go here too, once the bar can spawn at the top of the screen. */
-    if (g_bar.fly_surf_height > 0)
-        return g_bar.fly_surf_height;
+    if (g_bar.fly_ps.surf_height > 0)
+        return g_bar.fly_ps.surf_height;
     return flyout_other_height();
 }
 
@@ -19830,8 +19453,8 @@ static int
 menu_scroll_area_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return 0;
-    double mx = MENU_MARGIN_L;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mx = 0;
+    double mh_body = g_bar.menu_height;
     if (!in_rect(px, py, mx + POWER_COL_W, 0, MENU_WIDTH, mh_body)) return 0;
     double list_top, list_bottom;
     menu_list_area(mh_body, &list_top, &list_bottom);
@@ -19843,9 +19466,9 @@ menu_hit_test(double px, double py)
 {
     if (!g_bar.menu_open) return -1;
     menu_clamp_scroll();
-    double mx = MENU_MARGIN_L;
+    double mx = 0;
     double my = 0;
-    double mh_body = g_bar.menu_height - PPADDING;
+    double mh_body = g_bar.menu_height;
     if (!in_rect(px, py, mx + POWER_COL_W, my, MENU_WIDTH, mh_body)) return -1;
     double ry = py - my;
     double list_top, list_bottom;
@@ -19875,7 +19498,7 @@ group_popup_hit_test(double px, double py)
     if (!g_gpopup.open) return -1;
     double cur_h = g_gpopup.animating ? g_gpopup.anim_h : (double)g_gpopup.h;
     double cw = g_gpopup.animating ? g_gpopup.anim_w : (double)g_gpopup.w;
-    double ch = cur_h - PPADDING;
+    double ch = cur_h;
     double ox = g_gpopup.animating ? g_gpopup.anim_x : g_gpopup.x;
     double oy = g_gpopup.y + bar_y_offset() - cur_h;
     double cur_scroll = g_gpopup.animating ? g_gpopup.anim_scroll : g_gpopup.scroll;
@@ -19908,7 +19531,7 @@ group_popup_inside(double px, double py)
     double pw = g_gpopup.animating ? g_gpopup.anim_w : (double)g_gpopup.w;
     double ox = g_gpopup.animating ? g_gpopup.anim_x : g_gpopup.x;
     double oy = g_gpopup.y + bar_y_offset() - cur_h;
-    return in_rect(px, py, ox, oy, pw, cur_h - PPADDING);
+    return in_rect(px, py, ox, oy, pw, cur_h);
 }
 
 static int
@@ -19921,7 +19544,7 @@ gpopup_scrollbar_metrics(double *track_x, double *track_y, double *track_w,
     double pw = g_gpopup.animating ? g_gpopup.anim_w : (double)g_gpopup.w;
     double ox = g_gpopup.animating ? g_gpopup.anim_x : g_gpopup.x;
     double oy = g_gpopup.y + bar_y_offset() - cur_h;
-    double ph = cur_h - PPADDING;
+    double ph = cur_h;
     double view_x = ox + MENU_PADDING;
     double view_w = pw - MENU_PADDING * 2;
     double cur_scroll = g_gpopup.animating ? g_gpopup.anim_scroll : g_gpopup.scroll;
@@ -19966,7 +19589,7 @@ gpopup_scrollbar_set_from_x(double px, double grab_off)
     g_gpopup.scroll = t * g_gpopup.scroll_max;
     g_gpopup.anim_scroll = g_gpopup.scroll;
     g_gpopup.anim_target_scroll = g_gpopup.scroll;
-    g_bar.fly_needs_render = 1;
+    g_bar.fly_ps.needs_render = 1;
 }
 
 static int
@@ -20024,15 +19647,15 @@ bar_layer_configure(void *data, struct zwlr_layer_surface_v1 *surface,
     b->needs_render = 1;
     /* A toggle can race the initial layer configure; create the keyboard as
      * soon as the bar is ready. */
-    if (g_osk.open && !b->osk_popup)
+    if (g_osk.open && !b->osk_ps.popup)
         osk_surface_create(b);
     /* An output resize changes the bar width the popups span. Reposition them
      * against the new geometry; the heights are unchanged. */
-    if (w_changed && b->fly_popup)
+    if (w_changed && b->fly_ps.popup)
         flyout_update_size(b);
-    if (w_changed && b->menu_popup)
+    if (w_changed && b->menu_ps.popup)
         menu_update_size(b);
-    if (w_changed && b->osk_popup)
+    if (w_changed && b->osk_ps.popup)
         osk_update_size(b);
 }
 
@@ -20062,7 +19685,7 @@ on_flyout_surface(void)
 {
     /* fly_surface is NULL whenever no flyout is open, so without the NULL test
      * this would also be true for the pointer sitting over the desktop. */
-    return g_bar.fly_surface && g_pointer.enter_surface == g_bar.fly_surface;
+    return g_bar.fly_ps.surface && g_pointer.enter_surface == g_bar.fly_ps.surface;
 }
 
 static int
@@ -20071,7 +19694,7 @@ on_menu_surface(void)
     /* menu_surface is NULL while the launcher is closed, and enter_surface is
      * NULL whenever the pointer is over no surface at all, so the NULL test is
      * what stops a plain desktop click from reading as a launcher click. */
-    return g_bar.menu_surface && g_pointer.enter_surface == g_bar.menu_surface;
+    return g_bar.menu_ps.surface && g_pointer.enter_surface == g_bar.menu_ps.surface;
 }
 
 static int
@@ -20079,7 +19702,7 @@ on_osk_surface(void)
 {
     /* The keyboard owns its own popup surface now, separate from the flyout
      * strip, so its pointer hits have to be routed by surface. */
-    return g_bar.osk_surface && g_pointer.enter_surface == g_bar.osk_surface;
+    return g_bar.osk_ps.surface && g_pointer.enter_surface == g_bar.osk_ps.surface;
 }
 
 /* Fullscreen autohide (see struct bar). jtlabwc disables the TOP layer
@@ -20093,8 +19716,8 @@ on_osk_surface(void)
 static int
 fs_must_stay_visible(void)
 {
-    return g_bar.menu_open || g_menu_trans.closing || g_bar.fly_popup ||
-           g_bar.osk_popup || g_ctx.open || g_pointer.bar_drag_idx >= 0 ||
+    return g_bar.menu_open || g_menu_trans.closing || g_bar.fly_ps.popup ||
+           g_bar.osk_ps.popup || g_ctx.open || g_pointer.bar_drag_idx >= 0 ||
            g_pointer.mid_drag_idx >= 0;
 }
 
@@ -20538,7 +20161,6 @@ menu_hover_refresh(int on_menu)
     int old_idx = g_pointer.hover_menu_idx;
     int old_mid = g_pointer.hover_mid_pinned_idx;
     int old_phover = g_pmenu.hover;
-    int old_ctrl = g_sys.ctrl_hover;
     if (g_bar.menu_open && !g_ctx.open) {
         g_pointer.hover_menu_idx = on_menu ? menu_hit_test(g_pointer.x, g_pointer.y) : -1;
         if (g_pointer.mid_drag_idx >= 0)
@@ -20547,7 +20169,6 @@ menu_hover_refresh(int on_menu)
             g_pointer.hover_mid_pinned_idx = on_menu ? midpinned_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_pmenu.hover = on_menu ? menu_power_hit_test(g_pointer.x, g_pointer.y) : -1;
         hover_delay_set(&g_pmenu.tip, g_pmenu.hover, HOVER_TIP_DELAY_MS);
-        g_sys.ctrl_hover = on_menu ? sys_ctrl_hit_test(g_pointer.x, g_pointer.y) : -1;
         int pos = menu_pos_of_app(g_pointer.hover_menu_idx);
         if (pos >= 0) g_app.menu_sel = pos;
     } else {
@@ -20555,8 +20176,7 @@ menu_hover_refresh(int on_menu)
     }
     return old_idx != g_pointer.hover_menu_idx ||
            old_mid != g_pointer.hover_mid_pinned_idx ||
-           old_phover != g_pmenu.hover ||
-           old_ctrl != g_sys.ctrl_hover;
+           old_phover != g_pmenu.hover;
 }
 
 /* Hover state is split by surface: the bar's own items are only reachable while
@@ -20732,11 +20352,11 @@ pointer_refresh_hover(void)
     if (bar_changed)
         g_bar.needs_render = 1;
     if (fly_changed)
-        g_bar.fly_needs_render = 1;
+        g_bar.fly_ps.needs_render = 1;
     if (menu_changed && g_bar.menu_open)
-        g_bar.menu_needs_render = 1;
-    if (osk_changed && g_bar.osk_popup)
-        g_bar.osk_needs_render = 1;
+        g_bar.menu_ps.needs_render = 1;
+    if (osk_changed && g_bar.osk_ps.popup)
+        g_bar.osk_ps.needs_render = 1;
 }
 
 static void
@@ -21091,7 +20711,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         }
         if (idx >= 0)
             return;
-        double body_h = g_wlp.h - PPADDING;
+        double body_h = g_wlp.h;
         if (g_pointer.x >= g_wlp.x && g_pointer.x < g_wlp.x + g_wlp.w &&
             g_pointer.y >= g_wlp.y && g_pointer.y < g_wlp.y + body_h)
             return;
@@ -21123,7 +20743,8 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     radio_wifi_toggle();
                 else if (radio == RADIO_BLUETOOTH)
                     radio_bt_toggle();
-                /* Airplane mode is a dummy button for now: no backend. */
+                else if (radio == RADIO_AIRPLANE)
+                    radio_airplane_toggle();
                 render_request();
                 return;
             }
@@ -21147,7 +20768,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         }
         if (button == BTN_RIGHT) {
             /* Right-clicking a radio button goes straight to that radio's
-             * tab in jtnetworks. The airplane button is a dummy for now,
+             * tab in jtnetworks. The airplane button has no tab there,
              * so it has nowhere to go. Drop the panel (and its grab)
              * first, like the Speedtest action, so the compositor does
              * not hand focus back to the window behind the panel. */
@@ -21246,14 +20867,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     ? power_cmds_systemd : power_cmds_elogind;
                 run_cmd(power_cmds[prow], 0);
                 menu_close(&g_bar);
-                return;
-            }
-            int ctrl = sys_ctrl_hit_test(g_pointer.x, g_pointer.y);
-            if (ctrl >= 0) {
-                static const char *mpris_methods[3] = {
-                    "Previous", "PlayPause", "Next",
-                };
-                mpris_control(mpris_methods[ctrl]);
                 return;
             }
             int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
@@ -21470,7 +21083,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
     if (button == BTN_LEFT && popup_coords_safe(time) && g_wxpop.open &&
         on_flyout_surface()) {
         if (in_rect(g_pointer.x, g_pointer.y, g_wxpop.x, g_wxpop.y,
-                    g_wxpop.w, g_wxpop.h - PPADDING))
+                    g_wxpop.w, g_wxpop.h))
             return;
     }
 
@@ -21485,7 +21098,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             return;
         }
         if (in_rect(g_pointer.x, g_pointer.y, g_calpop.x, g_calpop.y,
-                    g_calpop.w, g_calpop.h - PPADDING))
+                    g_calpop.w, g_calpop.h))
             return;
     }
 
@@ -21658,7 +21271,7 @@ dnd_update_target(struct wl_surface *surface, double x, double y)
                 idx = gidx;
             }
         }
-    } else if (g_bar.fly_surface && surface == g_bar.fly_surface &&
+    } else if (g_bar.fly_ps.surface && surface == g_bar.fly_ps.surface &&
                g_gpopup.open) {
         int row = group_popup_hit_test(x, y);
         if (row >= 0) {
@@ -21922,7 +21535,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
     int over_wlp = on_fly && popup_coords_safe(t) && g_wlp.open &&
                    !g_wlp.closing &&
                    in_rect(g_pointer.x, g_pointer.y, g_wlp.x, g_wlp.y,
-                           g_wlp.w, g_wlp.h - PPADDING);
+                           g_wlp.w, g_wlp.h);
     if (over_wlp) {
         wlp_scroll(delta < 0 ? -40.0 : 40.0);
         return;
@@ -22612,7 +22225,7 @@ toplevel_remap_popups(int closed_idx, int old_last)
             }
             int old_h = g_gpopup.h;
             g_gpopup.n_windows = w;
-            g_gpopup.h = PPADDING + MENU_PADDING * 2 +
+            g_gpopup.h = MENU_PADDING * 2 +
                               g_gpopup.n_windows * MENU_ROW_HEIGHT;
             if (g_gpopup.hover_idx >= g_gpopup.n_windows) g_gpopup.hover_idx = -1;
             if (g_gpopup.n_windows == 0) {
@@ -22733,28 +22346,28 @@ cleanup(void)
     SURFACE_CLEAR(g_bar.cairo);
     if (g_bar.cr) { cairo_destroy(g_bar.cr); g_bar.cr = NULL; }
     shm_pool_cleanup(&g_bar.pool);
-    if (g_bar.fly_frame_cb) { wl_callback_destroy(g_bar.fly_frame_cb); g_bar.fly_frame_cb = NULL; }
-    SURFACE_CLEAR(g_bar.fly_cairo);
-    if (g_bar.fly_cr) { cairo_destroy(g_bar.fly_cr); g_bar.fly_cr = NULL; }
-    shm_pool_cleanup(&g_bar.fly_pool);
-    if (g_bar.fly_popup) { xdg_popup_destroy(g_bar.fly_popup); g_bar.fly_popup = NULL; }
-    if (g_bar.fly_xdg_surface) { xdg_surface_destroy(g_bar.fly_xdg_surface); g_bar.fly_xdg_surface = NULL; }
-    if (g_bar.fly_surface) { wl_surface_destroy(g_bar.fly_surface); g_bar.fly_surface = NULL; }
-    if (g_bar.menu_frame_cb) { wl_callback_destroy(g_bar.menu_frame_cb); g_bar.menu_frame_cb = NULL; }
-    SURFACE_CLEAR(g_bar.menu_cairo);
-    if (g_bar.menu_cr) { cairo_destroy(g_bar.menu_cr); g_bar.menu_cr = NULL; }
+    if (g_bar.fly_ps.frame_cb) { wl_callback_destroy(g_bar.fly_ps.frame_cb); g_bar.fly_ps.frame_cb = NULL; }
+    SURFACE_CLEAR(g_bar.fly_ps.cairo);
+    if (g_bar.fly_ps.cr) { cairo_destroy(g_bar.fly_ps.cr); g_bar.fly_ps.cr = NULL; }
+    shm_pool_cleanup(&g_bar.fly_ps.pool);
+    if (g_bar.fly_ps.popup) { xdg_popup_destroy(g_bar.fly_ps.popup); g_bar.fly_ps.popup = NULL; }
+    if (g_bar.fly_ps.xdg_surface) { xdg_surface_destroy(g_bar.fly_ps.xdg_surface); g_bar.fly_ps.xdg_surface = NULL; }
+    if (g_bar.fly_ps.surface) { wl_surface_destroy(g_bar.fly_ps.surface); g_bar.fly_ps.surface = NULL; }
+    if (g_bar.menu_ps.frame_cb) { wl_callback_destroy(g_bar.menu_ps.frame_cb); g_bar.menu_ps.frame_cb = NULL; }
+    SURFACE_CLEAR(g_bar.menu_ps.cairo);
+    if (g_bar.menu_ps.cr) { cairo_destroy(g_bar.menu_ps.cr); g_bar.menu_ps.cr = NULL; }
     /* The cairo surfaces point into the pool's mmap — drop them first. */
-    shm_pool_cleanup(&g_bar.menu_pool);
-    if (g_bar.menu_popup) { xdg_popup_destroy(g_bar.menu_popup); g_bar.menu_popup = NULL; }
-    if (g_bar.menu_xdg_surface) { xdg_surface_destroy(g_bar.menu_xdg_surface); g_bar.menu_xdg_surface = NULL; }
-    if (g_bar.menu_surface) { wl_surface_destroy(g_bar.menu_surface); g_bar.menu_surface = NULL; }
-    if (g_bar.osk_frame_cb) { wl_callback_destroy(g_bar.osk_frame_cb); g_bar.osk_frame_cb = NULL; }
-    SURFACE_CLEAR(g_bar.osk_cairo);
-    if (g_bar.osk_cr) { cairo_destroy(g_bar.osk_cr); g_bar.osk_cr = NULL; }
-    shm_pool_cleanup(&g_bar.osk_pool);
-    if (g_bar.osk_popup) { xdg_popup_destroy(g_bar.osk_popup); g_bar.osk_popup = NULL; }
-    if (g_bar.osk_xdg_surface) { xdg_surface_destroy(g_bar.osk_xdg_surface); g_bar.osk_xdg_surface = NULL; }
-    if (g_bar.osk_surface) { wl_surface_destroy(g_bar.osk_surface); g_bar.osk_surface = NULL; }
+    shm_pool_cleanup(&g_bar.menu_ps.pool);
+    if (g_bar.menu_ps.popup) { xdg_popup_destroy(g_bar.menu_ps.popup); g_bar.menu_ps.popup = NULL; }
+    if (g_bar.menu_ps.xdg_surface) { xdg_surface_destroy(g_bar.menu_ps.xdg_surface); g_bar.menu_ps.xdg_surface = NULL; }
+    if (g_bar.menu_ps.surface) { wl_surface_destroy(g_bar.menu_ps.surface); g_bar.menu_ps.surface = NULL; }
+    if (g_bar.osk_ps.frame_cb) { wl_callback_destroy(g_bar.osk_ps.frame_cb); g_bar.osk_ps.frame_cb = NULL; }
+    SURFACE_CLEAR(g_bar.osk_ps.cairo);
+    if (g_bar.osk_ps.cr) { cairo_destroy(g_bar.osk_ps.cr); g_bar.osk_ps.cr = NULL; }
+    shm_pool_cleanup(&g_bar.osk_ps.pool);
+    if (g_bar.osk_ps.popup) { xdg_popup_destroy(g_bar.osk_ps.popup); g_bar.osk_ps.popup = NULL; }
+    if (g_bar.osk_ps.xdg_surface) { xdg_surface_destroy(g_bar.osk_ps.xdg_surface); g_bar.osk_ps.xdg_surface = NULL; }
+    if (g_bar.osk_ps.surface) { wl_surface_destroy(g_bar.osk_ps.surface); g_bar.osk_ps.surface = NULL; }
     if (g_bar.layer_surface) { zwlr_layer_surface_v1_destroy(g_bar.layer_surface); g_bar.layer_surface = NULL; }
     if (g_bar.surface) { wl_surface_destroy(g_bar.surface); g_bar.surface = NULL; }
     output_bg_surface_destroy_all();
@@ -23048,9 +22661,9 @@ state_init(void)
 {
     memset(&g_bar, 0, sizeof(g_bar));
     g_bar.pool.fd = -1;
-    g_bar.fly_pool.fd = -1;
-    g_bar.menu_pool.fd = -1;
-    g_bar.osk_pool.fd = -1;
+    g_bar.fly_ps.pool.fd = -1;
+    g_bar.menu_ps.pool.fd = -1;
+    g_bar.osk_ps.pool.fd = -1;
     g_bar.fs_strip_pool.fd = -1;
     g_bar.scale = 1;
     g_pw.retry_delay_ms = 250;
@@ -23238,29 +22851,29 @@ main_loop(void)
         }
         /* A frame callback still pending from the resting frame must not
          * gate repaints forever once the opening animation has finished. */
-        if (g_bar.fly_needs_render)
-            surf_frame_recover(&g_bar.fly_frame_cb, &g_bar.fly_frame_pending,
-                               &g_bar.fly_frame_since_us);
-        if (g_bar.fly_needs_render && g_bar.fly_surf_configured &&
-            !g_bar.fly_frame_pending) {
+        if (g_bar.fly_ps.needs_render)
+            surf_frame_recover(&g_bar.fly_ps.frame_cb, &g_bar.fly_ps.frame_pending,
+                               &g_bar.fly_ps.frame_since_us);
+        if (g_bar.fly_ps.needs_render && g_bar.fly_ps.surf_configured &&
+            !g_bar.fly_ps.frame_pending) {
             /* Clear before rendering so a repaint requested *during* the
              * draw (e.g. wallpaper thumbnails still streaming in) survives
              * into the next iteration instead of being wiped here. */
-            g_bar.fly_needs_render = 0;
+            g_bar.fly_ps.needs_render = 0;
             flyout_surface_render(&g_bar);
         }
-        if (g_bar.menu_needs_render)
-            surf_frame_recover(&g_bar.menu_frame_cb, &g_bar.menu_frame_pending,
-                               &g_bar.menu_frame_since_us);
-        if (g_bar.menu_needs_render && g_bar.menu_surf_configured &&
-            !g_bar.menu_frame_pending) {
+        if (g_bar.menu_ps.needs_render)
+            surf_frame_recover(&g_bar.menu_ps.frame_cb, &g_bar.menu_ps.frame_pending,
+                               &g_bar.menu_ps.frame_since_us);
+        if (g_bar.menu_ps.needs_render && g_bar.menu_ps.surf_configured &&
+            !g_bar.menu_ps.frame_pending) {
             menu_surface_render(&g_bar);
-            g_bar.menu_needs_render = 0;
+            g_bar.menu_ps.needs_render = 0;
         }
-        if (g_bar.osk_needs_render && g_bar.osk_surf_configured &&
-            !g_bar.osk_frame_pending) {
+        if (g_bar.osk_ps.needs_render && g_bar.osk_ps.surf_configured &&
+            !g_bar.osk_ps.frame_pending) {
             osk_surface_render(&g_bar);
-            g_bar.osk_needs_render = 0;
+            g_bar.osk_ps.needs_render = 0;
         }
         /* Keep a mapped popup's frame clock alive after its opening
          * animation ends, the same way bar_anim_frame() below does for
@@ -23268,18 +22881,18 @@ main_loop(void)
          * whenever the last callback has been delivered. Without this
          * the loop parks with the surface's callback left pending and
          * hover/live-preview repaints never draw. */
-        if (g_bar.fly_popup && g_bar.fly_surf_configured &&
-            g_bar.fly_pool.buffer && !g_bar.fly_frame_pending)
-            surf_frame_pulse(g_bar.fly_surface, &g_bar.fly_frame_cb,
-                             &g_bar.fly_frame_pending,
-                             &g_bar.fly_frame_since_us,
-                             &fly_frame_listener, &g_bar);
-        if (g_bar.menu_popup && g_bar.menu_surf_configured &&
-            g_bar.menu_pool.buffer && !g_bar.menu_frame_pending)
-            surf_frame_pulse(g_bar.menu_surface, &g_bar.menu_frame_cb,
-                             &g_bar.menu_frame_pending,
-                             &g_bar.menu_frame_since_us,
-                             &menu_frame_listener, &g_bar);
+        if (g_bar.fly_ps.popup && g_bar.fly_ps.surf_configured &&
+            g_bar.fly_ps.pool.buffer && !g_bar.fly_ps.frame_pending)
+            surf_frame_pulse(g_bar.fly_ps.surface, &g_bar.fly_ps.frame_cb,
+                             &g_bar.fly_ps.frame_pending,
+                             &g_bar.fly_ps.frame_since_us,
+                             &popup_frame_listener, &g_bar.fly_ps);
+        if (g_bar.menu_ps.popup && g_bar.menu_ps.surf_configured &&
+            g_bar.menu_ps.pool.buffer && !g_bar.menu_ps.frame_pending)
+            surf_frame_pulse(g_bar.menu_ps.surface, &g_bar.menu_ps.frame_cb,
+                             &g_bar.menu_ps.frame_pending,
+                             &g_bar.menu_ps.frame_since_us,
+                             &popup_frame_listener, &g_bar.menu_ps);
         /* Fallback frame clock: animations are ticked by every surface's
          * own frame callback, so while a flyout/menu/keyboard surface has
          * a callback in flight it drives the clock itself and the bar
@@ -23289,8 +22902,8 @@ main_loop(void)
          * stationary bar commit a one-pixel damage to keep callbacks
          * coming -- its pixels are unchanged and not repainted. */
         if (g_bar.anim_clock && g_bar.configured && !g_bar.frame_pending &&
-            !g_bar.fly_frame_pending && !g_bar.menu_frame_pending &&
-            !g_bar.osk_frame_pending) {
+            !g_bar.fly_ps.frame_pending && !g_bar.menu_ps.frame_pending &&
+            !g_bar.osk_ps.frame_pending) {
             bar_anim_frame(&g_bar);
             g_bar.anim_clock = 0;
         }
@@ -23368,7 +22981,6 @@ teardown(void)
     }
     notif_layouts_drop_all();
     pango_cache_shutdown();
-    g_clear_object(&g_sni.art_session);
     g_clear_object(&g_wx.session);
     if (g_sys.props_sig)
         g_dbus_connection_signal_unsubscribe(g_sni.dbus_conn, g_sys.props_sig);

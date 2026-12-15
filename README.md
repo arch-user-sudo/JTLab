@@ -2,25 +2,6 @@
 
 A lightweight, highly configurable Wayland status bar for wlroots-based compositors. Built with Wayland client libraries, it provides a bottom bar packed with functionality from app launching to system monitoring.
 
-## Preview
-
-<p align="center">
-  <img src="Previews/screenshot-1792874606.png" width="32%" />
-  <img src="Previews/screenshot-1792874639.png" width="32%" />
-  <img src="Previews/screenshot-1792874650.png" width="32%" />
-</p>
-
-<p align="center">
-  <img src="Previews/screenshot-1792874669.png" width="32%" />
-  <img src="Previews/screenshot-1792874686.png" width="32%" />
-  <img src="Previews/screenshot-1792874701.png" width="32%" />
-</p>
-
-<p align="center">
-  <img src="Previews/screenshot-1792874719.png" width="32%" />
-  <img src="Previews/screenshot-1792874797.png" width="32%" />
-</p>
-
 ## Features
 
 ### Bar Layout
@@ -50,10 +31,9 @@ A lightweight, highly configurable Wayland status bar for wlroots-based composit
 - **Network status** display
 - **Clock with calendar popup** - interactive calendar showing current month with day navigation
 - **Notification center** with scrollable notification list, clear all, and per-notification actions
-- **Radio toggles** in the notification panel's quick-actions card: Wi-Fi and Bluetooth buttons (accent-lit while the radio is on, driven by the same NetworkManager/BlueZ D-Bus properties `jtnetworks` uses, and kept current as the radios change elsewhere). Left-click toggles the radio; right-click opens `jtnetworks` on that radio's tab. The airplane button beside them is a placeholder with no backend wired up yet
+- **Radio toggles** in the notification panel's quick-actions card: Wi-Fi, Bluetooth and Airplane buttons (accent-lit while the radio is on, driven by the same NetworkManager/BlueZ D-Bus properties `jtnetworks` uses, and kept current as the radios change elsewhere). Left-click toggles the radio; right-click on Wi-Fi/Bluetooth opens `jtnetworks` on that radio's tab. Airplane mode sets NetworkManager's `AirplaneMode` property, powering every managed radio down at once
 - **Weather** - current conditions and 5-day forecast using Open-Meteo API (no API key required). Location auto-resolves via geocoding with cached results.
-- **System stats** in the menu/system panel: CPU usage, RAM usage, GPU usage
-- **Mini music player** showing album art, track info, and playback controls (via PipeWire metadata)
+- **Mini music player** showing album art, track info, and playback controls (via MPRIS)
 
 ### Desktop Customization
 - **Wallpaper management** - rendered natively as a background layer surface per output. Browse and select wallpapers from a configurable directory in the workspace popup.
@@ -73,16 +53,15 @@ A lightweight, highly configurable Wayland status bar for wlroots-based composit
 - [wayland-client](https://wayland.freedesktop.org/)
 - [wayland-cursor](https://wayland.freedesktop.org/)
 - [wayland-protocols](https://gitlab.freedesktop.org/wayland/wayland-protocols)
-- [wlroots protocols](https://gitlab.freedesktop.org/wlroots/wlroots) - includes wlr-layer-shell, wlr-foreign-toplevel-management and wlr-gamma-control (protocol XML files provided in `protocols/`)
+- [wlroots protocols](https://gitlab.freedesktop.org/wlroots/wlroots) - includes wlr-layer-shell, wlr-foreign-toplevel-management and wlr-gamma-control (protocol XML files provided in `protocols/`; `ext-workspace-v1` and `xdg-shell` are taken from the installed wayland-protocols)
 
 ### Graphics & UI
 - [Cairo](https://www.cairographics.org/) - 2D rendering
 - [Pango](https://pango.gnome.org/) with [Pangocairo](https://docs.gtk.org/PangoCairo/) - text rendering
-- [librsvg](https://wiki.gnome.org/Projects/LibRsvg) - SVG rendering
 - [GDK-Pixbuf](https://docs.gtk.org/gdk-pixbuf/) - image loading
 
 ### System Integration
-- [GLib](https://docs.gtk.org/glib/) & [GIO](https://docs.gtk.org/gio/) - main loop, desktop file parsing, etc.
+- [GLib](https://docs.gtk.org/glib/) & [GIO](https://docs.gtk.org/gio/) - main loop, D-Bus (MPRIS, tray, notifications, radios), socket control, byte buffers, etc.
 - [PipeWire](https://pipewire.org/) (libpipewire-0.3) - audio control and media metadata
 - [libsoup 3.0](https://libsoup.gnome.org/) - HTTP requests for weather API
 - [xkbcommon](https://xkbcommon.org/) - keyboard handling
@@ -108,6 +87,10 @@ Build:
 ```bash
 make
 ```
+
+Optionally seed the default wallpaper (`yellow.jpg` into `~/Wallpapers` plus
+the persisted state) with an explicit `make wallpaper` -- building and
+installing no longer write to `$HOME`.
 
 This will generate:
 - `jtlab` - the status bar daemon
