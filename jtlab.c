@@ -292,7 +292,11 @@ typedef struct anim_src AnimSrc;
  * output width. Keeping them apart means the bar's buffer is allocated once at
  * BAR_HEIGHT and never changes, and a flyout frame only touches its own small
  * buffer. The flyout surface is shared by all nine flyouts, which is sound
- * because close_sibling_popups() guarantees only one is ever open. */
+ * because close_sibling_popups() guarantees only one is ever open. It is
+ * created at the incoming panel's height and never resized in place: a
+ * shorter panel taking over a taller surface bottom-anchors inside it
+ * (bar_y_offset() is the surface height), and only a panel that does not
+ * fit recreates it. No popup's height ever moves the bar's top edge. */
 struct bar {
     struct wl_surface *surface;
     struct zwlr_layer_surface_v1 *layer_surface;
@@ -2299,11 +2303,13 @@ static double popup_place_x(double anchor_x, double w, double edge);
 static int bar_y_offset(void);
 static void popup_reposition_bottom_anchored(void);
 
-/* Bottom-anchor a popup inside the shared flyout strip. The strip is sized to
- * the tallest open panel (bar_y_offset()), so a small panel drawn at y=0 would
- * float to the top of the screen whenever a taller panel (e.g. the full-height
- * notification sheet, including while it is sliding closed) is also open.
- * Anchoring to the strip bottom keeps it just above the bar. */
+/* Bottom-anchor a popup inside the shared flyout strip. Panels anchor to
+ * the surface bottom (bar_y_offset() is the surface height while one is
+ * mapped), so a small panel drawn at y=0 would float to the top of the
+ * screen whenever the surface is taller than it -- a leftover surface from
+ * a taller predecessor, or the full-height notification sheet, including
+ * while it is sliding closed. Anchoring to the surface bottom keeps it
+ * just above the bar, whose top edge is fixed. */
 static double
 popup_bottom_y(double h)
 {
@@ -2315,9 +2321,9 @@ popup_bottom_y(double h)
 static void
 popup_size_changed(void)
 {
-    /* Reposition bottom-anchored popups before resizing the strip so their y
-     * stays valid if the strip height changes (e.g. when the notification
-     * sheet finishes closing and the strip shrinks back down). */
+    /* Reposition bottom-anchored popups against the current surface height
+     * before flyout_update_size() possibly recreates the surface at a new
+     * height (the configure handler repositions again once it lands). */
     popup_reposition_bottom_anchored();
     /* A flyout opening or closing no longer resizes the bar -- only the strip
      * above it. The bar's own content is unaffected, so it only needs a repaint
@@ -3541,6 +3547,14 @@ static struct transition g_osk_trans;
  * commit must damage the whole surface instead of an animated sub-region. */
 static int g_fly_full_damage = 1;
 
+/* Height of the tallest panel at the last flyout_update_size() with a panel
+ * open. Only the close ease's travel distance: the snapshot slides down by
+ * the panel's own height, not by however tall the surface happens to be
+ * (a surface kept from a taller predecessor is taller than the panel).
+ * Captured while a panel is open because by close time every open flag
+ * is already 0. */
+static int g_fly_panel_h;
+
 /* Same idea for the menu surface: after (re)allocation the next commit must
  * be a full damage; after that, commits only damage the panel's x-range
  * (the surface is full output width, the panel is not). */
@@ -4330,7 +4344,11 @@ tray_menu_hit_test(double px, double py)
     if (!g_tm.open) return -1;
     if (!in_rect(px, py, g_tm.x, g_tm.y, g_tm.w, g_tm.height)) return -1;
     for (int i = 0; i < g_tm.n_row; i++) {
-        if (py >= g_tm.row[i].y0 && py < g_tm.row[i].y1) return i;
+        /* Row y0/y1 are panel-relative; the panel bottom-anchors inside the
+         * surface, so offset by its y (which popup_reposition may move
+         * without a re-layout). */
+        double ry = py - g_tm.y;
+        if (ry >= g_tm.row[i].y0 && ry < g_tm.row[i].y1) return i;
     }
     return -1;
 }
@@ -6910,13 +6928,18 @@ volpop_recalc_layout(void)
     g_volpop.w = pw;
     g_volpop.h = body_h + PPADDING;
     g_volpop.y = popup_bottom_y(g_volpop.h);
-    g_volpop.tab_y = tab_y;
-    g_volpop.list_y = list_y;
+    /* Sub-coordinates are absolute (surface-relative), not panel-relative:
+     * the panel need not sit at y=0 when it bottom-anchors inside a taller
+     * surface left over from a previous popup. tab_y/list_y above are
+     * panel-relative offsets used only to derive the heights. */
+    double oy = g_volpop.y;
+    g_volpop.tab_y = tab_y + oy;
+    g_volpop.list_y = list_y + oy;
     g_volpop.mute_x = px + MENU_PADDING;
-    g_volpop.mute_y = yc - VOL_MUTE_ICON / 2.0;
+    g_volpop.mute_y = yc - VOL_MUTE_ICON / 2.0 + oy;
     g_volpop.mute_w = VOL_MUTE_ICON;
     g_volpop.mute_h = VOL_MUTE_ICON;
-    g_volpop.slider_y = yc;
+    g_volpop.slider_y = yc + oy;
 
     char vlabel[8];
     snprintf(vlabel, sizeof(vlabel), "%d%%", 100);
@@ -14027,8 +14050,12 @@ bar_app_tip_popup_h(void)
            (int)(FONT_SIZE + 16) : 0;
 }
 
-/* Height of the open flyouts on the shared strip. The keyboard lives on its own
- * surface and deliberately does not contribute to this. */
+/* Height the open flyouts on the shared strip need: the tallest open panel
+ * (the tooltip counts only when nothing else is open). This sizes fresh
+ * surfaces and decides whether an existing surface fits (see
+ * flyout_update_size()); it no longer defines where panels anchor -- that
+ * is the surface height (bar_y_offset()). The keyboard lives on its own
+ * surface and deliberately does not contribute. */
 static int
 flyout_other_height(void)
 {
@@ -14738,8 +14765,9 @@ draw_close_button(cairo_t *cr, double xc, double yc, int hovered)
  * surface rather than being stacked into the bar's buffer, so opening one no
  * longer reallocates the bar or makes it repaint. They normally close their
  * siblings on open, but the wallpaper picker can deliberately overlay the
- * notification panel; either way they share the one strip, and
- * bar_y_offset() is what sizes it. */
+ * notification panel; either way they share the one surface, whose bottom
+ * edge sits at the bar's top -- bar_y_offset() is that surface's height and
+ * is what panels bottom-anchor against. */
 static void
 flyout_draw(cairo_t *cr, PangoLayout *pl)
 {
@@ -14949,7 +14977,8 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         for (int i = 0; i < g_tm.n_row; i++) {
             struct tray_menu_entry *e = &g_tm.e[g_tm.row[i].e_idx];
-            double row_y = g_tm.row[i].y0;
+            /* Rows are stored panel-relative; py is the panel's y. */
+            double row_y = py + g_tm.row[i].y0;
             double row_h = g_tm.row[i].y1 - g_tm.row[i].y0;
 
             if (e->is_separator) {
@@ -16756,6 +16785,11 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
     flyout_surface_size_alloc(b, b->fly_cfg_width, b->fly_cfg_height);
     b->fly_surf_configured = 1;
     b->fly_needs_render = 1;
+    /* Panels anchor against the surface height, which a recreate or a
+     * width reposition may just have changed: recompute their y now so the
+     * first frame at the new size is already bottom-anchored correctly. */
+    popup_reposition_bottom_anchored();
+    wlp_reposition();
     if (g_fly_trans.pending_open) {
         g_fly_trans.pending_open = 0;
         if (g_npop_slide_pending) {
@@ -16765,7 +16799,12 @@ flyout_xdg_surface_configure(void *data, struct xdg_surface *xdg_surface,
             transition_cancel(&g_fly_trans);
             notif_slide_start();
         } else {
-            transition_begin_open(&g_fly_trans, (double)b->fly_cfg_height,
+            /* Ease over the panel's own height: it bottom-anchors at the
+             * surface bottom, so travelling its height is exactly the rise
+             * from behind the bar, however tall the surface is. */
+            int pd = flyout_other_height();
+            transition_begin_open(&g_fly_trans,
+                                  pd > 0 ? (double)pd : (double)b->fly_cfg_height,
                                   &b->fly_needs_render);
         }
     } else if (g_npop_slide_pending) {
@@ -17317,14 +17356,37 @@ osk_menu_layout_changed(void)
     g_bar.osk_needs_render = 1;
 }
 
-/* Size the strip to whichever flyout is open, creating or dropping it as
- * needed. The reallocation happens in the configure handler; all that happens
- * here is ask for the right size and let the render flag follow. */
+/* Does the incoming panel (needing h px) not fit the current flyout
+ * surface? A surface still awaiting its first configure fits up to the
+ * height it was requested at. If the compositor clamped that request
+ * (configure came back smaller), recreating would just clamp again on
+ * every call, so accept the smaller surface. */
+static int
+flyout_needs_recreate(struct bar *b, int h)
+{
+    if (!b->fly_popup) return 0;
+    int usable = b->fly_surf_configured ? b->fly_surf_height
+                                        : b->fly_req_height;
+    if (h <= usable) return 0;
+    if (b->fly_surf_configured && b->fly_cfg_height < b->fly_req_height)
+        return 0;
+    return 1;
+}
+
+/* Bring the flyout surface up or down as flyouts open and close. The bar's
+ * own surface is always BAR_HEIGHT and never changes; this surface is
+ * created at the incoming panel's height and is never resized in place --
+ * a taller panel recreates it (see below), a shorter one simply
+ * bottom-anchors inside it. The reallocation happens in the configure
+ * handler; all that happens here is create/drop/recreate as needed and let
+ * the render flag follow. */
 static void
 flyout_update_size(struct bar *b)
 {
     if (!b->configured) return;
-    int h = bar_y_offset();
+    int h = flyout_other_height();
+    if (h > 0)
+        g_fly_panel_h = h;
 
     if (b->fly_surface)
         b->fly_needs_render = 1;
@@ -17344,9 +17406,13 @@ flyout_update_size(struct bar *b)
         if (b->fly_popup && b->fly_surf_configured && b->fly_cairo) {
             int scale = b->scale ? b->scale : 1;
             int horiz = g_fly_close_horizontal;
+            /* Travel only the panel's own height, not the surface's: the
+             * surface may be taller than the panel (kept from a taller
+             * predecessor), and easing over its full height would flash
+             * the panel out in a few frames and then sit empty. */
             double dist = horiz ? (g_bar.width - g_npop.x)
-                                : (double)b->fly_surf_height;
-            if (horiz && dist < 1.0) dist = b->fly_surf_height;
+                                : (double)g_fly_panel_h;
+            if (dist < 1.0) dist = b->fly_surf_height;
             if (transition_begin_close(&g_fly_trans, b->fly_cairo,
                                        b->fly_surf_width * scale,
                                        b->fly_surf_height * scale,
@@ -17369,34 +17435,38 @@ flyout_update_size(struct bar *b)
         fs_reveal_bar();
 
     /* A new popup is taking over the strip -- either replacing one that was
-     * still easing out, or a second switch landing before the previous resize
-     * configure arrived. The old content goes away at once and the new one
-     * eases open exactly like a fresh open. */
+     * still easing out, or a second switch landing before the previous
+     * surface's configure arrived. The old content goes away at once and
+     * the new one eases open exactly like a fresh open.
+     *
+     * The incoming panel needs h px. If the current surface already fits
+     * it, keep the surface: panels bottom-anchor against the surface
+     * height, so a shorter panel taking over a taller surface still lands
+     * flush above the bar and nothing needs to resize. Only when the panel
+     * does not fit is the surface dropped and recreated at height h by the
+     * create path below -- never resized in place, since a resize is
+     * asynchronous (reposition + configure) and frames drawn meanwhile
+     * would land on the outgoing surface's height. */
     if (g_fly_trans.closing || g_fly_trans.pending_open) {
         transition_cancel(&g_fly_trans);
-        if (b->fly_popup && b->fly_surf_height == h) {
-            /* Same height: no configure is coming. The notification panel
-             * starts its own horizontal slide instead of the strip's vertical
-             * ease; notif_slide_kick() runs right after this returns. */
+        if (flyout_needs_recreate(b, h)) {
+            flyout_surface_destroy(b);
+        } else if (b->fly_popup && !b->fly_surf_configured) {
+            /* Fresh surface still awaiting its configure at a fitting
+             * height: that configure starts the ease-in. (transition_cancel
+             * above cleared pending_open; restore it for the configure.) */
+            g_fly_trans.pending_open = 1;
+            b->fly_needs_render = 1;
+        } else if (b->fly_popup) {
+            /* Fits on the existing surface: no configure is coming. The
+             * notification panel starts its own horizontal slide instead of
+             * the strip's vertical ease; notif_slide_kick() runs right
+             * after this returns. */
             if (g_npop_slide_pending)
                 b->fly_needs_render = 1;
             else
-                transition_begin_open(&g_fly_trans, (double)h, &b->fly_needs_render);
-        } else {
-            /* The strip has to resize before the new content can be drawn.
-             * Park the content off-screen until the resize configure starts the
-             * real ease-in, so the old content disappears immediately instead
-             * of flashing in at full opacity and then animating. */
-            g_fly_trans.y = (double)h;
-            /* Hold the frame still until the resize configure starts the real
-             * ease-in; target == start keeps advance a no-op. */
-            g_fly_trans.y_target = (double)h;
-            g_fly_trans.start_y = (double)h;
-            g_fly_trans.start_us = g_get_monotonic_time();
-            g_fly_trans.active = 1;
-            g_fly_trans.pending_open = 1;
-            g_fly_trans.horizontal = 0;
-            b->fly_needs_render = 1;
+                transition_begin_open(&g_fly_trans, (double)h,
+                                      &b->fly_needs_render);
         }
     }
 
@@ -17425,16 +17495,29 @@ flyout_update_size(struct bar *b)
         }
     }
 
-    if (b->fly_req_width != b->width || b->fly_req_height != h) {
+    /* The open panel itself grew past the surface (a device appearing in
+     * the volume list, a taller group preview): recreate at the new height
+     * rather than resizing in place, same reasoning as a switch. Shrinking
+     * needs nothing -- the panel bottom-anchors inside the existing
+     * surface. A width change (output reconfigured) repositions in place
+     * at the surface's current height. */
+    if (flyout_needs_recreate(b, h)) {
+        flyout_surface_destroy(b);
+        flyout_surface_create(b, b->width, h);
+        g_box.resize_at_ms = now_ms();
+        return;
+    }
+    if (b->fly_req_width != b->width) {
+        int usable_h = b->fly_surf_configured ? b->fly_surf_height
+                                              : b->fly_req_height;
         if (xdg_popup_get_version(b->fly_popup) >=
             XDG_POPUP_REPOSITION_SINCE_VERSION) {
             struct xdg_positioner *pos =
-                bar_popup_positioner(b, b->width, h);
+                bar_popup_positioner(b, b->width, usable_h);
             if (pos) {
                 xdg_popup_reposition(b->fly_popup, pos, ++b->fly_reposition_token);
                 xdg_positioner_destroy(pos);
                 b->fly_req_width = b->width;
-                b->fly_req_height = h;
             }
         }
     } else {
@@ -17864,9 +17947,16 @@ pinned_running(int pinned_idx)
 static int
 bar_y_offset(void)
 {
-    /* Each panel's height already carries its bottom pad, so the strip is
-     * exactly as tall as the open panels stacked on it. A top inset would go
-     * here too, once the bar can spawn at the top of the screen. */
+    /* Bottom-anchor reference for panels: the height of the flyout surface
+     * while one is mapped, otherwise the open panels' height (a surface is
+     * about to be created at that height). Panels anchor to the surface
+     * bottom -- which the positioner puts exactly at the bar's top edge --
+     * so no popup's height ever moves the bar's top, and a panel taking
+     * over a taller surface left by its predecessor still lands flush
+     * above the bar instead of floating at the surface's top. A top inset
+     * would go here too, once the bar can spawn at the top of the screen. */
+    if (g_bar.fly_surf_height > 0)
+        return g_bar.fly_surf_height;
     return flyout_other_height();
 }
 
