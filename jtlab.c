@@ -567,6 +567,11 @@ struct gpopup_preview {
     int failed;
     guint recapture_id;
     int ext_idx;
+    struct ext_foreign_toplevel_handle_v1 *ext_handle;
+    int preload;              /* cache-owned capture, not a popup slot */
+    cairo_surface_t *thumb;   /* downscaled cache copy (preload only) */
+    int64_t thumb_at_ms;
+    int preload_tries;
     double anim_dx;
     double anim_dx_start;
 };
@@ -602,6 +607,14 @@ struct group_popup {
 #define GPOPUP_PREVIEW_GAP 8
 
 static struct group_popup g_gpopup = { 0 };
+
+/* Persistent downscaled preview cache, keyed by ext-toplevel handle.
+ * Entries are captured in the background while no panel is open, so the
+ * grouped/all-windows preview can draw a thumbnail on its first animated
+ * frame instead of a blank placeholder while the compositor capture
+ * session spins up. Only the thumbnail copy is retained; the full-size
+ * capture buffer is released as soon as the copy is made. */
+static struct gpopup_preview *g_preview_cache[MAX_TOPLEVELS];
 
 struct close_popup {
     int open;
@@ -3016,6 +3029,7 @@ apps_data_dirs(const char **dirs, int max)
 }
 
 static void menu_filter_update(void);
+static void menu_name_layouts_warm_all(void);
 static void pinned_save(void);
 static void mid_pinned_save(void);
 
@@ -3272,6 +3286,9 @@ apps_refresh(void)
 {
     apps_load_icons();
     menu_filter_update();
+    /* Shape labels for newly seen/renamed apps now, so the all-apps
+     * panel never shapes on its opening frames. */
+    menu_name_layouts_warm_all();
     render_request();
 }
 
@@ -6110,6 +6127,8 @@ ctx_hit_test(double px, double py)
     return -1;
 }
 
+static void gpopup_preview_cache_clear(void);
+
 static void
 gpopup_preview_destroy(struct gpopup_preview *p)
 {
@@ -6124,6 +6143,7 @@ gpopup_preview_destroy(struct gpopup_preview *p)
     /* The cairo surface wraps pool.data without copying: destroy it
      * before the mapping it points into goes away. */
     if (p->surface) { cairo_surface_destroy(p->surface); p->surface = NULL; }
+    if (p->thumb) { cairo_surface_destroy(p->thumb); p->thumb = NULL; }
     if (p->pool.buffer) { wl_buffer_destroy(p->pool.buffer); p->pool.buffer = NULL; }
     if (p->pool.wl_pool) { wl_shm_pool_destroy(p->pool.wl_pool); p->pool.wl_pool = NULL; }
     if (p->pool.data && p->pool.data != MAP_FAILED) { munmap(p->pool.data, p->pool.size); p->pool.data = NULL; }
@@ -6133,7 +6153,7 @@ gpopup_preview_destroy(struct gpopup_preview *p)
 }
 
 static void
-gpopup_previews_clear(void)
+gpopup_preview_slots_clear(void)
 {
     for (int i = 0; i < MAX_WINDOWS_PER_GROUP; i++) {
         if (g_gpopup.previews[i]) {
@@ -6141,6 +6161,13 @@ gpopup_previews_clear(void)
             g_gpopup.previews[i] = NULL;
         }
     }
+}
+
+static void
+gpopup_previews_clear(void)
+{
+    gpopup_preview_slots_clear();
+    gpopup_preview_cache_clear();
 }
 
 static struct gpopup_preview *
@@ -6154,6 +6181,136 @@ gpopup_preview_ensure(int idx)
         g_gpopup.previews[idx]->pool.fd = -1;
     }
     return g_gpopup.previews[idx];
+}
+
+static struct gpopup_preview *
+gpopup_preview_cache_find(struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    if (!handle) return NULL;
+    for (int i = 0; i < MAX_TOPLEVELS; i++) {
+        struct gpopup_preview *p = g_preview_cache[i];
+        if (p && p->ext_handle == handle) return p;
+    }
+    return NULL;
+}
+
+static cairo_surface_t *
+gpopup_preview_cache_thumb(struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    struct gpopup_preview *p = gpopup_preview_cache_find(handle);
+    return p ? p->thumb : NULL;
+}
+
+static void
+gpopup_preview_cache_clear(void)
+{
+    for (int i = 0; i < MAX_TOPLEVELS; i++) {
+        if (g_preview_cache[i]) {
+            gpopup_preview_destroy(g_preview_cache[i]);
+            g_preview_cache[i] = NULL;
+        }
+    }
+}
+
+static int
+gpopup_preview_ext_index_for_handle(
+        struct ext_foreign_toplevel_handle_v1 *handle)
+{
+    if (!handle) return -1;
+    for (int i = 0; i < g_n_ext_toplevels; i++)
+        if (g_ext_toplevels[i].handle == handle) return i;
+    return -1;
+}
+
+/* Downscale a full-size capture into the card's preview area (at the
+ * output scale). The result is the only copy the cache retains. */
+static cairo_surface_t *
+gpopup_preview_make_thumb(cairo_surface_t *src)
+{
+    if (!src || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS)
+        return NULL;
+    int sw = cairo_image_surface_get_width(src);
+    int sh = cairo_image_surface_get_height(src);
+    if (sw <= 0 || sh <= 0) return NULL;
+    double box_w = GPOPUP_PREVIEW_CARD_W - 12;
+    double box_h = GPOPUP_PREVIEW_CARD_H - 36;
+    int scale = g_bar.scale ? g_bar.scale : 1;
+    double s = fmin(box_w / sw, box_h / sh);
+    int dw = (int)(sw * s * scale + 0.5);
+    int dh = (int)(sh * s * scale + 0.5);
+    if (dw < 1) dw = 1;
+    if (dh < 1) dh = 1;
+    cairo_surface_t *thumb =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, dw, dh);
+    if (cairo_surface_status(thumb) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(thumb);
+        return NULL;
+    }
+    cairo_t *cr = cairo_create(thumb);
+    cairo_scale(cr, s * scale, s * scale);
+    cairo_set_source_surface(cr, src, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    if (cairo_surface_status(thumb) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(thumb);
+        return NULL;
+    }
+    cairo_surface_flush(thumb);
+    return thumb;
+}
+
+/* Store a downscaled copy of a captured surface in the cache. Called
+ * from the live slot capture path, so one open refreshes the cache for
+ * the next. */
+static void
+gpopup_preview_cache_store(struct ext_foreign_toplevel_handle_v1 *handle,
+                           int ext_idx, cairo_surface_t *src)
+{
+    if (!handle || !src) return;
+    struct gpopup_preview *p = gpopup_preview_cache_find(handle);
+    if (!p) {
+        int slot = -1;
+        for (int i = 0; i < MAX_TOPLEVELS; i++) {
+            if (!g_preview_cache[i]) { slot = i; break; }
+        }
+        if (slot < 0) return;
+        p = calloc(1, sizeof(struct gpopup_preview));
+        if (!p) return;
+        p->ext_idx = -1;
+        p->pool.fd = -1;
+        p->preload = 1;
+        p->ext_handle = handle;
+        g_preview_cache[slot] = p;
+    }
+    cairo_surface_t *thumb = gpopup_preview_make_thumb(src);
+    if (!thumb) return;
+    if (p->thumb) cairo_surface_destroy(p->thumb);
+    p->thumb = thumb;
+    p->thumb_at_ms = now_ms();
+    p->ext_handle = handle;
+    if (ext_idx >= 0) p->ext_idx = ext_idx;
+    p->failed = 0;
+}
+
+/* Drop the full-size capture state (frame/session/buffer) but keep the
+ * object and any cached thumbnail. Used once a preload thumbnail has
+ * been copied out, so the cache never retains window-sized buffers. */
+static void
+gpopup_preview_release_capture(struct gpopup_preview *p)
+{
+    if (!p) return;
+    if (p->frame) { ext_image_copy_capture_frame_v1_destroy(p->frame); p->frame = NULL; }
+    if (p->session) { ext_image_copy_capture_session_v1_destroy(p->session); p->session = NULL; }
+    if (p->surface) { cairo_surface_destroy(p->surface); p->surface = NULL; }
+    if (p->pool.buffer) { wl_buffer_destroy(p->pool.buffer); p->pool.buffer = NULL; }
+    if (p->pool.wl_pool) { wl_shm_pool_destroy(p->pool.wl_pool); p->pool.wl_pool = NULL; }
+    if (p->pool.data && p->pool.data != MAP_FAILED) { munmap(p->pool.data, p->pool.size); p->pool.data = NULL; }
+    if (p->pool.fd >= 0) { close(p->pool.fd); p->pool.fd = -1; }
+    p->pool.size = 0;
+    p->buf_width = p->buf_height = p->buf_format = 0;
+    p->width = p->height = 0;
+    p->pending = 0;
 }
 
 static void
@@ -6189,16 +6346,38 @@ static void gpopup_preview_start(int idx);
 
 static void gpopup_preview_request_frame(struct gpopup_preview *p);
 
+static void gpopup_preview_begin_session(struct gpopup_preview *p, int ext_idx);
+
 static gboolean
 gpopup_preview_recapture_cb(gpointer data)
 {
     struct gpopup_preview *p = data;
+    if (!p) return G_SOURCE_REMOVE;
+    p->recapture_id = 0;
+    if (p->preload) {
+        /* Background cache capture: retry a bounded number of times and
+         * never touch the panel -- it is only drawn once its opening
+         * animation runs. */
+        if (p->pending) return G_SOURCE_REMOVE;
+        if (++p->preload_tries > 3) {
+            gpopup_preview_release_capture(p);
+            p->failed = p->thumb ? 0 : 1;
+            return G_SOURCE_REMOVE;
+        }
+        if (p->session && p->pool.buffer)
+            gpopup_preview_request_frame(p);
+        else {
+            if (p->session) gpopup_preview_release_capture(p);
+            gpopup_preview_begin_session(p,
+                gpopup_preview_ext_index_for_handle(p->ext_handle));
+        }
+        return G_SOURCE_REMOVE;
+    }
     int idx = -1;
     for (int i = 0; i < g_gpopup.n_windows; i++) {
         if (g_gpopup.previews[i] == p) { idx = i; break; }
     }
-    if (!p || idx < 0) return G_SOURCE_REMOVE;
-    p->recapture_id = 0;
+    if (idx < 0) return G_SOURCE_REMOVE;
     if (!g_gpopup.open || g_gpopup.mode != GPOPUP_PREVIEW) return G_SOURCE_REMOVE;
     if (p->pending) return G_SOURCE_REMOVE;
     if (p->session && p->pool.buffer)
@@ -6236,6 +6415,26 @@ gpopup_preview_frame_ready(void *data, struct ext_image_copy_capture_frame_v1 *f
             (int)p->width, (int)p->height, stride);
         cairo_surface_mark_dirty(p->surface);
     }
+    if (p->preload) {
+        /* Background cache capture: keep only the downscaled copy and
+         * release the full-size buffer. No panel render is requested --
+         * the panel draws only when its animation runs. */
+        if (p->surface && cairo_surface_status(p->surface) == CAIRO_STATUS_SUCCESS) {
+            cairo_surface_t *thumb = gpopup_preview_make_thumb(p->surface);
+            if (thumb) {
+                if (p->thumb) cairo_surface_destroy(p->thumb);
+                p->thumb = thumb;
+                p->thumb_at_ms = now_ms();
+            }
+        }
+        p->failed = p->thumb ? 0 : 1;
+        p->preload_tries = 0;
+        gpopup_preview_release_capture(p);
+        return;
+    }
+    if (p->ext_handle && p->surface &&
+        cairo_surface_status(p->surface) == CAIRO_STATUS_SUCCESS)
+        gpopup_preview_cache_store(p->ext_handle, p->ext_idx, p->surface);
     if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW)
         render_request();
     gpopup_preview_schedule_recapture(p);
@@ -6395,6 +6594,46 @@ static const struct ext_image_copy_capture_session_v1_listener gpopup_preview_se
 static int find_ext_toplevel_for_wlr(int tl_idx, const char *used_ext);
 
 static void
+gpopup_preview_begin_session(struct gpopup_preview *p, int ext_idx)
+{
+    if (!p || p->pending) return;
+    if (p->session) { gpopup_preview_request_frame(p); return; }
+    if (ext_idx < 0 || ext_idx >= g_n_ext_toplevels)
+        ext_idx = gpopup_preview_ext_index_for_handle(p->ext_handle);
+    if (ext_idx < 0 || ext_idx >= g_n_ext_toplevels) {
+        p->failed = 1;
+        return;
+    }
+    if (!g_wl.ext_capture_mgr || !g_wl.ext_toplevel_capture_mgr) {
+        p->failed = 1;
+        gpopup_preview_schedule_recapture(p);
+        return;
+    }
+
+    struct ext_image_capture_source_v1 *src =
+        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
+            g_wl.ext_toplevel_capture_mgr, g_ext_toplevels[ext_idx].handle);
+    if (!src) {
+        p->failed = 1;
+        if (p->preload) gpopup_preview_schedule_recapture(p);
+        return;
+    }
+
+    p->shm_format = WL_SHM_FORMAT_ARGB8888;
+    p->ext_idx = ext_idx;
+    p->ext_handle = g_ext_toplevels[ext_idx].handle;
+    p->session = ext_image_copy_capture_manager_v1_create_session(
+        g_wl.ext_capture_mgr, src, 0);
+    ext_image_capture_source_v1_destroy(src);
+    if (!p->session) {
+        p->failed = 1;
+        if (p->preload) gpopup_preview_schedule_recapture(p);
+        return;
+    }
+    ext_image_copy_capture_session_v1_add_listener(p->session, &gpopup_preview_session_listener, p);
+}
+
+static void
 gpopup_preview_start(int idx)
 {
     if (idx < 0 || idx >= g_gpopup.n_windows) return;
@@ -6402,11 +6641,6 @@ gpopup_preview_start(int idx)
     if (!p) return;
     if (p->pending) return;
     if (p->session) { gpopup_preview_request_frame(p); return; }
-    if (!g_wl.ext_capture_mgr || !g_wl.ext_toplevel_capture_mgr) {
-        p->failed = 1;
-        gpopup_preview_schedule_recapture(p);
-        return;
-    }
 
     int ext_idx = p->ext_idx;
     if (ext_idx < 0 || ext_idx >= g_n_ext_toplevels) {
@@ -6422,23 +6656,12 @@ gpopup_preview_start(int idx)
         if (ext_idx < 0) {
             p->failed = 1;
             p->ext_idx = -1;
+            p->ext_handle = NULL;
             gpopup_preview_schedule_recapture(p);
             return;
         }
-        p->ext_idx = ext_idx;
     }
-
-    struct ext_image_capture_source_v1 *src =
-        ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
-            g_wl.ext_toplevel_capture_mgr, g_ext_toplevels[ext_idx].handle);
-    if (!src) { p->failed = 1; return; }
-
-    p->shm_format = WL_SHM_FORMAT_ARGB8888;
-    p->session = ext_image_copy_capture_manager_v1_create_session(
-        g_wl.ext_capture_mgr, src, 0);
-    ext_image_capture_source_v1_destroy(src);
-    if (!p->session) { p->failed = 1; return; }
-    ext_image_copy_capture_session_v1_add_listener(p->session, &gpopup_preview_session_listener, p);
+    gpopup_preview_begin_session(p, ext_idx);
 }
 
 static void
@@ -6447,6 +6670,92 @@ gpopup_preview_start_all(void)
     if (g_gpopup.mode != GPOPUP_PREVIEW) return;
     for (int i = 0; i < g_gpopup.n_windows; i++)
         gpopup_preview_start(i);
+}
+
+/* --- Background preview preload ---------------------------------------
+ * Captures run detached from the popup slots: no panel surface is
+ * created or rendered for them (the panel still draws only when its
+ * opening animation runs). A successful capture keeps just the
+ * downscaled thumbnail, ready for the first animated frame. */
+
+static void
+gpopup_preview_start_preload(struct gpopup_preview *p)
+{
+    if (!p || p->pending || p->recapture_id) return;
+    if (p->session && p->pool.buffer) {
+        gpopup_preview_request_frame(p);
+        return;
+    }
+    if (p->session) return;  /* session live, waiting for its done event */
+    gpopup_preview_begin_session(p,
+        gpopup_preview_ext_index_for_handle(p->ext_handle));
+}
+
+static void
+gpopup_preview_preload_ext(int ext_idx, int refresh_stale)
+{
+    if (ext_idx < 0 || ext_idx >= g_n_ext_toplevels) return;
+    struct ext_foreign_toplevel_handle_v1 *handle =
+        g_ext_toplevels[ext_idx].handle;
+    if (!handle) return;
+    /* A live slot capture for this window is already running (panel
+     * open): its frames refresh the cache via cache_store(). */
+    for (int i = 0; i < g_gpopup.n_windows; i++) {
+        struct gpopup_preview *pv = g_gpopup.previews[i];
+        if (pv && pv->ext_handle == handle) return;
+    }
+    struct gpopup_preview *p = gpopup_preview_cache_find(handle);
+    if (p && (p->pending || p->recapture_id || p->session)) return;
+    if (p && p->thumb) {
+        if (!refresh_stale) return;
+        if (now_ms() - p->thumb_at_ms < 2000) return;
+        /* Stale thumbnail: recapture in the background, keeping the old
+         * copy as the fallback until the new frame lands. */
+    } else if (p && p->failed) {
+        if (!refresh_stale) return;
+    }
+    if (!p) {
+        int slot = -1;
+        for (int i = 0; i < MAX_TOPLEVELS; i++) {
+            if (!g_preview_cache[i]) { slot = i; break; }
+        }
+        if (slot < 0) return;
+        p = calloc(1, sizeof(struct gpopup_preview));
+        if (!p) return;
+        p->ext_idx = -1;
+        p->pool.fd = -1;
+        p->preload = 1;
+        p->ext_handle = handle;
+        g_preview_cache[slot] = p;
+    }
+    p->preload = 1;
+    p->ext_idx = ext_idx;
+    p->ext_handle = handle;
+    p->preload_tries = 0;
+    p->failed = 0;
+    gpopup_preview_start_preload(p);
+}
+
+static void
+gpopup_preview_preload_all(int refresh_stale)
+{
+    for (int i = 0; i < g_n_ext_toplevels && i < MAX_TOPLEVELS; i++)
+        gpopup_preview_preload_ext(i, refresh_stale);
+}
+
+static void
+gpopup_preview_preload_wlr(int *wins, int n, int refresh_stale)
+{
+    char used_ext[MAX_TOPLEVELS];
+    memset(used_ext, 0, sizeof(used_ext));
+    for (int i = 0; i < n; i++) {
+        int tl = wins[i];
+        if (tl < 0 || tl >= g_n_toplevels) continue;
+        int ext_idx = find_ext_toplevel_for_wlr(tl, used_ext);
+        if (ext_idx < 0) continue;
+        if (ext_idx < MAX_TOPLEVELS) used_ext[ext_idx] = 1;
+        gpopup_preview_preload_ext(ext_idx, refresh_stale);
+    }
 }
 
 static void gpopup_anim_advance(void);
@@ -6538,11 +6847,17 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
             g_gpopup.previews[i] = old_previews[old_i];
             old_taken[old_i] = 1;
             g_gpopup.previews[i]->ext_idx = ext_idx;
+            g_gpopup.previews[i]->ext_handle =
+                (ext_idx >= 0 && ext_idx < g_n_ext_toplevels)
+                    ? g_ext_toplevels[ext_idx].handle : NULL;
             /* Keep capture surface/session; anim_dx reset below after anim_start snapshot */
         } else {
             g_gpopup.previews[i] = calloc(1, sizeof(struct gpopup_preview));
             if (g_gpopup.previews[i]) {
                 g_gpopup.previews[i]->ext_idx = ext_idx;
+                g_gpopup.previews[i]->ext_handle =
+                    (ext_idx >= 0 && ext_idx < g_n_ext_toplevels)
+                        ? g_ext_toplevels[ext_idx].handle : NULL;
                 g_gpopup.previews[i]->pool.fd = -1;
             }
         }
@@ -6812,7 +7127,10 @@ gpopup_close(void)
     g_gpopup.open = 0;
     g_gpopup.scroll_drag = 0;
     gpopup_clear_hover();
-    gpopup_previews_clear();
+    /* Drop the live slot captures, but retain the downscaled cache:
+     * the next open draws from it immediately, and its background
+     * captures keep running without rendering anything while closed. */
+    gpopup_preview_slots_clear();
     popup_size_changed();
 }
 
@@ -16039,9 +16357,17 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                 double pv_y = card_y + 6;
                 double pv_w = GPOPUP_PREVIEW_CARD_W - 12;
                 double pv_h = card_h - 36;
-                if (pv && pv->surface && cairo_surface_status(pv->surface) == CAIRO_STATUS_SUCCESS) {
-                    int sw = cairo_image_surface_get_width(pv->surface);
-                    int sh = cairo_image_surface_get_height(pv->surface);
+                /* Live capture if it has landed; otherwise the thumbnail
+                 * preloaded in the background before the panel opened. */
+                cairo_surface_t *pv_surf = NULL;
+                if (pv && pv->surface &&
+                    cairo_surface_status(pv->surface) == CAIRO_STATUS_SUCCESS)
+                    pv_surf = pv->surface;
+                else if (pv && pv->ext_handle)
+                    pv_surf = gpopup_preview_cache_thumb(pv->ext_handle);
+                if (pv_surf) {
+                    int sw = cairo_image_surface_get_width(pv_surf);
+                    int sh = cairo_image_surface_get_height(pv_surf);
                     if (sw > 0 && sh > 0) {
                         double scale = fmin(pv_w / sw, pv_h / sh);
                         double dw = sw * scale;
@@ -16053,7 +16379,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                         cairo_clip(cr);
                         cairo_translate(cr, dx, dy);
                         cairo_scale(cr, scale, scale);
-                        cairo_set_source_surface(cr, pv->surface, 0, 0);
+                        cairo_set_source_surface(cr, pv_surf, 0, 0);
                         cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
                         cairo_paint(cr);
                         cairo_restore(cr);
@@ -20108,6 +20434,21 @@ bar_hover_refresh(int on_bar, int on_fly)
         }
     }
     {
+        /* Hover intent: warm the panels that are about to open, without
+         * rendering them. The all-apps menu gets its icons/labels ready
+         * on launcher hover; the all-windows preview gets every window
+         * thumbnail captured on tiling-icon hover. */
+        static int was_pill_hover, was_tiling_hover;
+        if (g_pointer.hover_pill && !was_pill_hover && !g_bar.menu_open) {
+            apps_load_icons();
+            menu_name_layouts_warm_all();
+        }
+        if (g_pointer.hover_tiling && !was_tiling_hover)
+            gpopup_preview_preload_all(1);
+        was_pill_hover = g_pointer.hover_pill;
+        was_tiling_hover = g_pointer.hover_tiling;
+    }
+    {
         int tip_target = -1;
         if (g_pointer.hover_pinned_idx >= 0)
             tip_target = g_pointer.hover_pinned_idx;
@@ -20135,6 +20476,29 @@ bar_hover_refresh(int on_bar, int on_fly)
                 }
             }
             if (same) tip_target = -1;
+        }
+        /* Hovering a grouped/pinned app with several windows: capture
+         * its previews now, so the click that opens the panel draws
+         * thumbnails on the first animated frame. */
+        if (tip_target >= 0 && tip_target != g_bar_app_tip.target) {
+            if (tip_target < 10000) {
+                int pi = tip_target;
+                if (pi >= 0 && pi < g_app.n_pinned &&
+                    g_app.pinned[pi] >= 0 && g_app.pinned[pi] < g_app.n_apps) {
+                    int wins[MAX_WINDOWS_PER_GROUP];
+                    int count = windows_of_app(&g_app.apps[g_app.pinned[pi]],
+                                               wins, MAX_WINDOWS_PER_GROUP);
+                    if (count > 1)
+                        gpopup_preview_preload_wlr(wins, count, 1);
+                }
+            } else {
+                int gi = tip_target - 10000;
+                if (gi >= 0 && gi < g_box.n_taskbar_groups) {
+                    struct taskbar_group *g = &g_box.taskbar_groups[gi];
+                    if (g->n_windows > 1)
+                        gpopup_preview_preload_wlr(g->windows, g->n_windows, 1);
+                }
+            }
         }
         hover_delay_set(&g_bar_app_tip, tip_target, HOVER_TIP_DELAY_MS);
     }
@@ -21764,8 +22128,19 @@ ext_toplevel_handle_closed(void *data, struct ext_foreign_toplevel_handle_v1 *h)
             p->pending = 0;
             p->failed = 1;
             p->ext_idx = -1;
+            p->ext_handle = NULL;
         } else if (p->ext_idx > idx) {
             p->ext_idx--;
+        }
+    }
+    for (int i = 0; i < MAX_TOPLEVELS; i++) {
+        struct gpopup_preview *cp = g_preview_cache[i];
+        if (!cp) continue;
+        if (cp->ext_handle == h) {
+            gpopup_preview_destroy(cp);
+            g_preview_cache[i] = NULL;
+        } else if (cp->ext_idx > idx) {
+            cp->ext_idx--;
         }
     }
     ext_foreign_toplevel_handle_v1_destroy(h);
@@ -21793,6 +22168,13 @@ static void
 ext_toplevel_handle_done(void *data, struct ext_foreign_toplevel_handle_v1 *h)
 {
     (void)data;
+    /* A new/updated toplevel's properties are complete: capture its
+     * preview thumbnail in the background so it is ready before any
+     * panel opens. No-op while a live slot capture covers it. */
+    {
+        int pidx = find_ext_toplevel(h);
+        if (pidx >= 0) gpopup_preview_preload_ext(pidx, 0);
+    }
     if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
         g_gpopup.focus_on_leave_idx >= 0) {
         int idx = find_ext_toplevel(h);
