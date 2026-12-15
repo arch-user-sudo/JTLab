@@ -2383,6 +2383,8 @@ popup_size_changed(void)
         flyout_update_size(&g_bar);
 }
 static void menu_close(struct bar *b);
+static void menu_open(struct bar *b);
+static int flyout_other_height(void);
 static void menu_toggle_ctl(void);
 /* Fullscreen autohide (defined with the pointer handlers below): opening
  * the launcher over a fullscreen window also reveals the bar above it,
@@ -3692,6 +3694,12 @@ struct transition {
 };
 
 static struct transition g_fly_trans;
+/* The single queued-open slot: a popup open that landed while a predecessor
+ * was easing out waits here until the ease finishes, then animates in (see
+ * popup_ease_out_active() / popup_release_queued()). At most one open is
+ * queued at a time; opening the other surface supersedes it. */
+enum popup_queued { POPUP_QUEUED_NONE, POPUP_QUEUED_FLYOUT, POPUP_QUEUED_MENU };
+static enum popup_queued g_popup_queued;
 static struct transition g_menu_trans;
 static struct transition g_osk_trans;
 
@@ -9702,6 +9710,45 @@ static int g_fly_skip_close;
  * back out when dismissed. */
 static struct transition g_wlp_trans;
 
+/* Is any popup ease-out still running? (strip close snapshot, launcher
+ * menu close, or the notification sheet / wallpaper picker slide-out.) */
+static int
+popup_ease_out_active(void)
+{
+    return g_fly_trans.closing || g_menu_trans.closing ||
+           (g_npop_trans.active && g_npop_trans.closing) ||
+           (g_wlp_trans.active && g_wlp_trans.closing);
+}
+
+/* Is a flyout panel (other than the sheet/picker pair, which may legitimately
+ * coexist) open? Used to tell a queued incoming flyout from a staying panel. */
+static int
+popup_flyout_open(void)
+{
+    return g_gpopup.open || g_cpop.open || g_volpop.open || g_tm.open ||
+           g_wspop.open || g_calpop.open || g_wxpop.open;
+}
+
+/* Release the queued open, if any, once no ease-out is running. Called from
+ * every close-done path; the queued surface's own update/configure then
+ * starts its ease-in. */
+static void
+popup_release_queued(void)
+{
+    if (popup_ease_out_active())
+        return;
+    if (flyout_other_height() > 0) {
+        /* flyout_update_size() consumes the queue (and supersedes a
+         * queued menu open) on its release path. */
+        flyout_update_size(&g_bar);
+    } else if (g_popup_queued == POPUP_QUEUED_MENU) {
+        g_popup_queued = POPUP_QUEUED_NONE;
+        menu_open(&g_bar);
+    } else {
+        g_popup_queued = POPUP_QUEUED_NONE;
+    }
+}
+
 static void
 notif_slide_start(void)
 {
@@ -9728,6 +9775,9 @@ notif_slide_kick(void)
      * Starting earlier would spend part of the ease before the first frame is
      * mapped, which can make the sheet appear already in place. */
     if (g_fly_trans.pending_open) return;
+    /* A predecessor is easing out; leave the slide pending for the
+     * configure/release path once it finishes. */
+    if (popup_ease_out_active()) return;
     if (g_bar.fly_popup && !g_bar.fly_surf_configured) return;
     g_npop_slide_pending = 0;
     notif_slide_start();
@@ -9813,6 +9863,7 @@ notifpop_close_done(void)
     g_fly_skip_close = 1;
     popup_size_changed();
     g_fly_skip_close = 0;
+    popup_release_queued();
 }
 
 static void
@@ -10845,6 +10896,7 @@ wlp_finish_close(void)
      * next open joins it before rebuilding the entry list, and
      * teardown joins it before freeing. */
     popup_size_changed();
+    popup_release_queued();
 }
 
 static void
@@ -16313,7 +16365,7 @@ draw_close_button(cairo_t *cr, double xc, double yc, int hovered)
 static void
 flyout_draw(cairo_t *cr, PangoLayout *pl)
 {
-    if (g_gpopup.open) {
+    if (g_gpopup.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         if (g_gpopup.animating) gpopup_anim_advance();
         double cur_h = g_gpopup.animating ? g_gpopup.anim_h : (double)g_gpopup.h;
         double pw = g_gpopup.animating ? g_gpopup.anim_w : (double)g_gpopup.w;
@@ -16483,7 +16535,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_cpop.open) {
+    if (g_cpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_cpop.x;
         double py = g_cpop.y;
         double pw = g_cpop.w;
@@ -16516,7 +16568,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_tm.open && g_tm.n_row > 0) {
+    if (g_tm.open && g_tm.n_row > 0 && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_tm.x;
         double py = g_tm.y;
         double pw = g_tm.w;
@@ -16588,7 +16640,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_volpop.open) {
+    if (g_volpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         if (g_box.audio_present)
             audio_snapshot(&g_box.vol_snap);
         volpop_recalc_layout();
@@ -16718,7 +16770,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_wspop.open) {
+    if (g_wspop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_wspop.x;
         double py = g_wspop.y;
         double pw = g_wspop.w;
@@ -16759,7 +16811,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_calpop.open) {
+    if (g_calpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         static const char *mon_names[12] = {
             "January", "February", "March", "April", "May", "June",
             "July", "August", "September", "October", "November", "December",
@@ -16878,7 +16930,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_wxpop.open) {
+    if (g_wxpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_wxpop.x;
         double py = g_wxpop.y;
         double pw = g_wxpop.w;
@@ -18167,6 +18219,7 @@ menu_close_done(void)
 {
     /* Runs from the transition tick once the strip has eased fully out. */
     menu_surface_destroy(&g_bar);
+    popup_release_queued();
 }
 
 /* ---------------------------------------------------------------------------
@@ -18279,10 +18332,13 @@ fly_commit(struct bar *b)
      * not upload the full-height buffer every frame. The tooltip
      * draws outside panel rects and the group preview animates its
      * own geometry, so either still forces full damage above; a
-     * closing snapshot likewise has no open panel rects left and
-     * stays full-damage. Heights use the full panel h (a superset
-     * of the PPADDING-trimmed body actually drawn). */
-    if (!partial && !g_gpopup.animating && !g_bar_app_tip.shown) {
+     * closing snapshot likewise stays full-damage (a switch that
+     * deferred its open during the ease has already set the incoming
+     * panel's open flag, but the pixels moving are the outgoing
+     * snapshot's, outside that rect). Heights use the full panel h
+     * (a superset of the PPADDING-trimmed body actually drawn). */
+    if (!partial && !popup_ease_out_active() && !g_gpopup.animating &&
+        !g_bar_app_tip.shown) {
         double surf_b = (double)b->fly_surf_height;
         double pb;
         if (g_gpopup.open) {
@@ -18641,6 +18697,8 @@ flyout_close_done(void)
 {
     /* Runs from the transition tick once the strip has eased fully out. */
     flyout_surface_destroy(&g_bar);
+    /* Release whatever open queued behind this close ease. */
+    popup_release_queued();
 }
 
 /* ---------------------------------------------------------------------------
@@ -19078,6 +19136,9 @@ flyout_update_size(struct bar *b)
 {
     if (!b->configured) return;
     int h = flyout_other_height();
+    /* A flyout opening supersedes a menu open queued behind a close ease. */
+    if (h > 0 && g_popup_queued == POPUP_QUEUED_MENU)
+        g_popup_queued = POPUP_QUEUED_NONE;
     if (h > 0)
         g_fly_panel_h = h;
     if (h > g_fly_warm_h)
@@ -19095,6 +19156,10 @@ flyout_update_size(struct bar *b)
         b->fly_needs_render = 1;
 
     if (h <= 0) {
+        /* Nothing is queued to open any more (e.g. the waiting panel was
+         * toggled shut during its predecessor's ease-out). */
+        if (g_popup_queued == POPUP_QUEUED_FLYOUT)
+            g_popup_queued = POPUP_QUEUED_NONE;
         /* The compositor already dismissed the grab, so there is no mapped
          * surface left to animate; tear the popup down now. */
         if (b->fly_dismissed || g_fly_skip_close) {
@@ -19139,8 +19204,15 @@ flyout_update_size(struct bar *b)
 
     /* A new popup is taking over the strip -- either replacing one that was
      * still easing out, or a second switch landing before the previous
-     * surface's configure arrived. The old content goes away at once and
-     * the new one eases open exactly like a fresh open.
+     * surface's configure arrived.
+     *
+     * If the outgoing panel is easing out, let it finish first: its open
+     * flag is already 0 and the incoming panel's is already 1. For a strip
+     * close, flyout_close_done() recreates the surface for the incoming
+     * panel once the close completes; for a sheet/picker slide-out (which
+     * keeps the surface), the wait releases here and the incoming panel
+     * eases in on the existing surface. Cancelling the close here would
+     * make the outgoing panel vanish at once.
      *
      * The incoming panel needs h px. If the current surface already fits
      * it, keep the surface: panels bottom-anchor against the surface
@@ -19150,7 +19222,32 @@ flyout_update_size(struct bar *b)
      * create path below -- never resized in place, since a resize is
      * asynchronous (reposition + configure) and frames drawn meanwhile
      * would land on the outgoing surface's height. */
-    if (g_fly_trans.closing || g_fly_trans.pending_open) {
+    /* Wait for any predecessor ease-out to finish before animating in.
+     * Strip/menu closes always block; a sheet/picker slide-out blocks
+     * only when another flyout is the incoming panel (the sheet/picker
+     * pair legitimately coexists). */
+    if (popup_ease_out_active() &&
+        (g_fly_trans.closing || g_menu_trans.closing ||
+         g_popup_queued == POPUP_QUEUED_FLYOUT || popup_flyout_open())) {
+        g_popup_queued = POPUP_QUEUED_FLYOUT;
+        return;
+    }
+    if (g_popup_queued == POPUP_QUEUED_FLYOUT) {
+        g_popup_queued = POPUP_QUEUED_NONE;
+        /* First frame after the wait: upload the whole surface so no
+         * predecessor pixels survive outside the incoming rect, then
+         * ease in on the kept surface. (A destroyed/recreated surface
+         * needs neither: its allocation already forces full damage and
+         * its configure starts the ease.) */
+        g_fly_full_damage = 1;
+        if (g_npop_slide_pending && b->fly_popup && b->fly_surf_configured)
+            notif_slide_kick();
+        else if (b->fly_popup && b->fly_surf_configured &&
+                 !flyout_needs_recreate(b, h) && !g_npop_slide_pending)
+            transition_begin_open(&g_fly_trans, (double)h,
+                                  &b->fly_needs_render);
+    }
+    if (g_fly_trans.pending_open) {
         transition_cancel(&g_fly_trans);
         if (flyout_needs_recreate(b, h)) {
             flyout_surface_destroy(b);
@@ -19499,6 +19596,8 @@ close_siblings_for_popup(void)
 static void
 close_all_popups(void)
 {
+    /* An explicit dismiss-all also drops any queued open. */
+    g_popup_queued = POPUP_QUEUED_NONE;
     /* The launcher menu lives on its own surface and is not part of the
      * sibling set, so close both groups. The keyboard is deliberately kept:
      * it stays open until its own toggle (or the wallpaper picker) closes it,
@@ -19533,6 +19632,12 @@ menu_open(struct bar *b)
     if (g_menu_trans.closing)
         transition_cancel(&g_menu_trans);
     close_siblings_for_popup();
+    /* Let a predecessor flyout finish easing out first; the close-done
+     * paths release this queue via popup_release_queued(). */
+    g_popup_queued = POPUP_QUEUED_MENU;
+    if (popup_ease_out_active())
+        return;
+    g_popup_queued = POPUP_QUEUED_NONE;
     menu_search_clear();
     b->menu_scroll = 0;
     b->menu_anim_px = 0;
