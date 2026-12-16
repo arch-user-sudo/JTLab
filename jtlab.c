@@ -1,6 +1,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <signal.h>
 #include <spawn.h>
@@ -188,6 +189,7 @@ struct toplevel_entry {
     struct zwlr_foreign_toplevel_handle_v1 *handle;
     char *app_id;
     char *title;
+    int pid;
     cairo_surface_t *icon;
     int activated;
     int fullscreen;
@@ -206,6 +208,9 @@ struct ext_toplevel_entry {
     struct ext_foreign_toplevel_handle_v1 *handle;
     char *app_id;
     char *title;
+    /* Parsed from the identifier ("pid-<pid>-<serial>"): ext-foreign-
+     * toplevel-list has no pid event of its own. */
+    int pid;
 };
 static struct ext_toplevel_entry g_ext_toplevels[MAX_TOPLEVELS];
 static int g_n_ext_toplevels = 0;
@@ -7372,10 +7377,16 @@ gpopup_open_jk_preview(void)
             int wlr = -1;
             int old = (i < MAX_TOPLEVELS) ? old_ext_wlr[i] : -1;
             if (old >= 0 && old < g_n_toplevels && !used_wlr[old]) {
-                const char *ea = g_ext_toplevels[i].app_id;
-                const char *wa = g_toplevels[old].app_id;
-                if (ea && wa && strcmp(ea, wa) == 0)
-                    wlr = old;
+                int ep = g_ext_toplevels[i].pid;
+                int wp = g_toplevels[old].pid;
+                if (ep > 0 && wp > 0) {
+                    if (ep == wp) wlr = old;
+                } else {
+                    const char *ea = g_ext_toplevels[i].app_id;
+                    const char *wa = g_toplevels[old].app_id;
+                    if (ea && wa && strcmp(ea, wa) == 0)
+                        wlr = old;
+                }
             }
             if (wlr < 0)
                 wlr = find_wlr_toplevel_for_ext(i, used_wlr);
@@ -22112,8 +22123,26 @@ static int
 find_ext_toplevel_for_wlr(int tl_idx, const char *used_ext)
 {
     if (tl_idx < 0 || tl_idx >= g_n_toplevels) return -1;
+    int pid = g_toplevels[tl_idx].pid;
     const char *app_id = g_toplevels[tl_idx].app_id;
     const char *title = g_toplevels[tl_idx].title;
+    /* The pid is the reliable key: app_id can be empty, arrive late or be
+     * shared by unrelated processes.  Pair within the process by title
+     * first, then hand out the remaining handles in order. */
+    if (pid > 0) {
+        for (int i = 0; i < g_n_ext_toplevels; i++) {
+            if (used_ext && used_ext[i]) continue;
+            if (g_ext_toplevels[i].pid != pid) continue;
+            const char *et = g_ext_toplevels[i].title;
+            if (title && et && strcmp(title, et) == 0)
+                return i;
+        }
+        for (int i = 0; i < g_n_ext_toplevels; i++) {
+            if (used_ext && used_ext[i]) continue;
+            if (g_ext_toplevels[i].pid == pid)
+                return i;
+        }
+    }
     for (int i = 0; i < g_n_ext_toplevels; i++) {
         if (used_ext && used_ext[i]) continue;
         const char *ea = g_ext_toplevels[i].app_id;
@@ -22146,8 +22175,23 @@ static int
 find_wlr_toplevel_for_ext(int ext_idx, const char *used_wlr)
 {
     if (ext_idx < 0 || ext_idx >= g_n_ext_toplevels) return -1;
+    int pid = g_ext_toplevels[ext_idx].pid;
     const char *app_id = g_ext_toplevels[ext_idx].app_id;
     const char *title = g_ext_toplevels[ext_idx].title;
+    if (pid > 0) {
+        for (int i = 0; i < g_n_toplevels; i++) {
+            if (used_wlr && used_wlr[i]) continue;
+            if (g_toplevels[i].pid != pid) continue;
+            const char *wt = g_toplevels[i].title;
+            if (title && wt && strcmp(title, wt) == 0)
+                return i;
+        }
+        for (int i = 0; i < g_n_toplevels; i++) {
+            if (used_wlr && used_wlr[i]) continue;
+            if (g_toplevels[i].pid == pid)
+                return i;
+        }
+    }
     for (int i = 0; i < g_n_toplevels; i++) {
         if (used_wlr && used_wlr[i]) continue;
         const char *wa = g_toplevels[i].app_id;
@@ -22313,7 +22357,17 @@ ext_toplevel_handle_app_id(void *data, struct ext_foreign_toplevel_handle_v1 *h,
 
 static void
 ext_toplevel_handle_identifier(void *data, struct ext_foreign_toplevel_handle_v1 *h, const char *identifier)
-{ (void)data; (void)h; (void)identifier; }
+{
+    (void)data;
+    int idx = find_ext_toplevel(h);
+    if (idx < 0) return;
+    g_ext_toplevels[idx].pid = 0;
+    if (identifier && strncmp(identifier, "pid-", 4) == 0) {
+        long pid = strtol(identifier + 4, NULL, 10);
+        if (pid > 0 && pid <= INT_MAX)
+            g_ext_toplevels[idx].pid = (int)pid;
+    }
+}
 
 static void
 ext_toplevel_list_handle_toplevel(void *data, struct ext_foreign_toplevel_list_v1 *list,
@@ -22362,6 +22416,7 @@ static const struct ext_foreign_toplevel_list_v1_listener ext_toplevel_list_list
 
 static void toplevel_handle_title(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *title);
 static void toplevel_handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *app_id);
+static void toplevel_handle_pid(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, int32_t pid);
 static void toplevel_handle_closed(void *data, struct zwlr_foreign_toplevel_handle_v1 *h);
 static void toplevel_handle_done(void *data, struct zwlr_foreign_toplevel_handle_v1 *h);
 static void toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, struct wl_array *state);
@@ -22378,6 +22433,7 @@ static const struct zwlr_foreign_toplevel_handle_v1_listener toplevel_handle_lis
     .done = toplevel_handle_done,
     .closed = toplevel_handle_closed,
     .parent = toplevel_handle_parent,
+    .pid = toplevel_handle_pid,
 };
 
 enum toplevel_string_field {
@@ -22409,6 +22465,15 @@ static void
 toplevel_handle_app_id(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, const char *app_id)
 {
     toplevel_set_string(data, h, app_id, TOPLEVEL_STRING_APP_ID);
+}
+
+static void
+toplevel_handle_pid(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, int32_t pid)
+{
+    (void)data;
+    int idx = find_toplevel(h);
+    if (idx < 0) return;
+    g_toplevels[idx].pid = (int)pid;
 }
 
 static void
@@ -22796,7 +22861,7 @@ registry_global(void *data, struct wl_registry *reg, uint32_t name,
             xdg_wm_base_add_listener(g_wl.xdg_wm_base, &xdg_wm_base_listener, NULL);
     } else if (strcmp(interface, zwlr_foreign_toplevel_manager_v1_interface.name) == 0) {
         if (g_wl.toplevel_mgr) return;
-        uint32_t v = version < 3 ? version : 3;
+        uint32_t v = version < 4 ? version : 4;
         g_wl.toplevel_mgr = wl_registry_bind(reg, name, &zwlr_foreign_toplevel_manager_v1_interface, v);
         g_wl.toplevel_mgr_name = name;
         if (g_wl.toplevel_mgr)
