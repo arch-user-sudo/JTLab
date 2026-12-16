@@ -455,6 +455,12 @@ theme_set_accent(unsigned rgb)
     g_theme.accent = rgb;
 }
 
+/* Bumped by render_request() whenever content (not just a transition's
+ * offset) changes. Open-ease snapshots compare against it to know when the
+ * cached frame went stale. Atomic: render_request() also runs on the PW
+ * thread. */
+static _Atomic unsigned g_content_epoch;
+
 static void
 render_request(void)
 {
@@ -466,6 +472,20 @@ render_request(void)
     g_bar.fly_ps.needs_render = 1;
     g_bar.menu_ps.needs_render = 1;
     g_bar.osk_ps.needs_render = 1;
+    /* Real content changed (not just an ease moving pixels): an open-ease
+     * snapshot taken before this point no longer matches and is dropped by
+     * the render path. Atomic because this runs on the PW thread too. */
+    atomic_fetch_add(&g_content_epoch, 1);
+}
+
+/* Input can change what a surface should show mid-ease through flags that
+ * are set directly (hover state, button feedback) instead of through
+ * render_request(); bump the epoch there as well so an open-ease snapshot
+ * is dropped rather than freezing the feedback until the ease ends. */
+static void
+content_epoch_bump(void)
+{
+    atomic_fetch_add(&g_content_epoch, 1);
 }
 
 struct hover_delay {
@@ -3627,6 +3647,9 @@ struct transition {
     cairo_surface_t *live_pending; /* not yet copied: source of the snapshot */
     int live_w, live_h;         /* device-pixel size of live_pending */
     int snapshot_pending;       /* copy live_pending before next clear */
+    int open_snap;          /* snapshot is resting content for an open ease */
+    int snap_blocked;       /* content changed mid-ease: draw live until done */
+    unsigned snap_epoch;    /* g_content_epoch at capture */
     _Atomic int *flag;      /* the surface's needs_render flag to poke */
     void (*done)(void);     /* teardown once a close has finished */
 };
@@ -3719,12 +3742,13 @@ transition_advance(struct transition *t)
     t->y = floor(t->y + 0.5);
 }
 
+static void transition_open_finish(struct transition *t);
+
 static gboolean
 transition_tick(void *data)
 {
     struct transition *t = data;
     transition_advance(t);
-
     if (fabs(t->y_target - t->y) < 0.5) {
         t->y = t->y_target;
         t->src = NULL;
@@ -3736,6 +3760,8 @@ transition_tick(void *data)
             t->done = NULL;
             transition_free_snapshot(t);
             if (done) done();
+        } else {
+            transition_open_finish(t);
         }
         return G_SOURCE_REMOVE;
     }
@@ -3769,6 +3795,8 @@ static void
 transition_cancel(struct transition *t)
 {
     transition_stop(t);
+    t->open_snap = 0;
+    t->snap_blocked = 0;
     t->active = 0;
     t->closing = 0;
     t->pending_open = 0;
@@ -3782,6 +3810,8 @@ static void
 transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
 {
     transition_stop(t);
+    t->open_snap = 0;
+    t->snap_blocked = 0;
     t->flag = flag;
     t->done = NULL;
     t->closing = 0;
@@ -3808,6 +3838,8 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
                       void (*done)(void))
 {
     transition_stop(t);
+    t->open_snap = 0;
+    t->snap_blocked = 0;
     t->snapshot = NULL;
     t->flag = flag;
     t->done = done;
@@ -3941,6 +3973,73 @@ transition_draw_snapshot(cairo_t *cr, struct transition *t)
     cairo_paint(cr);
     cairo_restore(cr);
     return 1;
+}
+
+/* Open-ease snapshots: the same trick the close ease uses, applied to the
+ * opening slide. The panel's resting frame is drawn once, captured, and
+ * every following ease frame is one blit of it at the eased offset instead
+ * of a full panel redraw. A content change (render_request) bumps
+ * g_content_epoch; the snapshot is then dropped and the rest of the ease
+ * draws live, so hover/search feedback is never frozen behind a stale
+ * frame. The transition's own ticks set only the needs_render flag, not
+ * the epoch, so the ease itself never invalidates the snapshot. */
+
+/* Capture the resting frame for an open ease. The surface must already show
+ * the panel at rest (no translation applied). */
+static void
+transition_open_capture(struct transition *t, cairo_surface_t *surface, int scale)
+{
+    int w = cairo_image_surface_get_width(surface);
+    int h = cairo_image_surface_get_height(surface);
+    if (w <= 0 || h <= 0) return;
+    cairo_surface_flush(surface);
+    cairo_surface_t *snap =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+    if (cairo_surface_status(snap) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(snap);
+        return;
+    }
+    cairo_t *sc = cairo_create(snap);
+    cairo_set_source_surface(sc, surface, 0, 0);
+    cairo_set_operator(sc, CAIRO_OPERATOR_SOURCE);
+    cairo_paint(sc);
+    cairo_destroy(sc);
+    if (cairo_surface_status(snap) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(snap);
+        return;
+    }
+    if (t->snapshot) cairo_surface_destroy(t->snapshot);
+    t->snapshot = snap;
+    t->snap_scale = scale ? scale : 1;
+    t->open_snap = 1;
+    t->snap_epoch = atomic_load(&g_content_epoch);
+}
+
+/* Drop an open-ease snapshot whose content went stale. Returns 1 when the
+ * caller should draw live instead. */
+static int
+transition_open_stale(struct transition *t)
+{
+    if (!t->open_snap || !t->snapshot) return 0;
+    if (atomic_load(&g_content_epoch) == t->snap_epoch) return 0;
+    cairo_surface_destroy(t->snapshot);
+    t->snapshot = NULL;
+    t->open_snap = 0;
+    t->snap_blocked = 1;   /* no recapture until the next open */
+    return 1;
+}
+
+/* Free an open-ease snapshot at the end of its ease without the heap trim
+ * the close path does: an open happens on every popup show, and trimming
+ * there would add a stall right when the animation settles. */
+static void
+transition_open_finish(struct transition *t)
+{
+    if (t->open_snap && t->snapshot) {
+        cairo_surface_destroy(t->snapshot);
+        t->snapshot = NULL;
+    }
+    t->open_snap = 0;
 }
 
 struct tray_item {
@@ -9680,6 +9779,11 @@ static void wlp_reposition(void);
  * the strip itself is drawn at rest while the panel travels. */
 static struct transition g_npop_trans;
 static int g_npop_slide_pending;
+
+/* Set while flyout_draw() paints a resting frame to be captured as an
+ * open-ease snapshot: the sheet/picker slides then skip their own translate
+ * (and the picker its group), so the capture shows the panel at rest. */
+static int g_snap_capture;
 static int g_fly_close_horizontal;
 static int g_fly_skip_close;
 
@@ -16839,7 +16943,7 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
     if (g_npop.open) {
         /* The notification sheet owns a horizontal transition from the right
          * edge of the output, isolated from the strip's own vertical ease. */
-        int npop_slide = g_npop_trans.active;
+        int npop_slide = g_npop_trans.active && !g_snap_capture;
         if (npop_slide) {
             transition_advance(&g_npop_trans);
             /* The sheet enters from fully off-screen, so there is nothing to
@@ -17092,7 +17196,8 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
     }
 
     if (g_wlp.open) {
-        int wlp_animate = g_wlp_trans.active || g_wlp.closing;
+        int wlp_animate = (g_wlp_trans.active || g_wlp.closing) &&
+                          !g_snap_capture;
         if (wlp_animate) {
             transition_advance(&g_wlp_trans);
             /* Bound the animation group to the picker so a frame does not
@@ -17887,6 +17992,7 @@ menu_surface_render(struct bar *b)
     cairo_restore(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
+    transition_open_stale(&g_menu_trans);
     if (transition_draw_snapshot(cr, &g_menu_trans)) {
         cairo_surface_flush(b->menu_ps.cairo);
         menu_commit(b);
@@ -17900,6 +18006,31 @@ menu_surface_render(struct bar *b)
         return;
     }
     layout_set_font_size(pl, FONT_SIZE);
+
+    if (g_menu_trans.active && !g_menu_trans.closing &&
+        !g_menu_trans.snap_blocked && !g_menu_trans.snapshot) {
+        /* First frame of an open ease: draw the resting frame once and
+         * capture it. The rest of the ease is a blit of that frame
+         * (transition_draw_snapshot above), a fraction of a full redraw. */
+        cairo_save(cr);
+        menu_draw(cr, pl, g_bar.menu_height);
+        cairo_restore(cr);
+        transition_open_capture(&g_menu_trans, b->menu_ps.cairo,
+                                b->scale ? b->scale : 1);
+        /* Re-clear: the blit must not composite over the resting frame
+         * that was just drawn to capture it. */
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        if (transition_draw_snapshot(cr, &g_menu_trans)) {
+            g_object_unref(pl);
+            cairo_surface_flush(b->menu_ps.cairo);
+            menu_commit(b);
+            return;
+        }
+    }
 
     int translated = transition_begin_frame(cr, &g_menu_trans);
     menu_draw(cr, pl, g_bar.menu_height);
@@ -18270,6 +18401,27 @@ flyout_on_xdg_configure(struct popup_surface *ps)
     }
 }
 
+/* Which transition's ease can be snapshot-blitted on the flyout surface right
+ * now, if any. Only one moving thing at a time, and only while it is the sole
+ * panel whose pixels shift: the blit moves the whole cached frame, so a
+ * coexisting panel (the sheet and the picker may legitimately be open
+ * together) would be dragged along with it. The group preview animates its
+ * geometry and the bar-app tooltip fades in on its own clock, so either one
+ * also rules a snapshot out. */
+static struct transition *
+flyout_snap_transition(void)
+{
+    if (g_gpopup.animating || g_bar_app_tip.shown) return NULL;
+    int fly = g_fly_trans.active && !g_fly_trans.closing;
+    int sheet = g_npop_trans.active;
+    int picker = g_wlp_trans.active;
+    if (fly + sheet + picker != 1) return NULL;
+    if (fly) return &g_fly_trans;
+    if (sheet)
+        return (g_wlp.open || popup_flyout_open()) ? NULL : &g_npop_trans;
+    return (g_npop.open || popup_flyout_open()) ? NULL : &g_wlp_trans;
+}
+
 static void
 flyout_surface_render(struct bar *b)
 {
@@ -18283,7 +18435,15 @@ flyout_surface_render(struct bar *b)
     cairo_restore(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
+    transition_open_stale(&g_fly_trans);
+    struct transition *st = flyout_snap_transition();
+    if (st && st != &g_fly_trans) transition_open_stale(st);
     if (transition_draw_snapshot(cr, &g_fly_trans)) {
+        cairo_surface_flush(b->fly_ps.cairo);
+        fly_commit(b);
+        return;
+    }
+    if (st && st != &g_fly_trans && transition_draw_snapshot(cr, st)) {
         cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
         return;
@@ -18296,6 +18456,27 @@ flyout_surface_render(struct bar *b)
         return;
     }
     layout_set_font_size(pl, FONT_SIZE);
+
+    if (st && !st->snap_blocked && !st->snapshot) {
+        g_snap_capture = 1;
+        cairo_save(cr);
+        flyout_draw(cr, pl);
+        cairo_restore(cr);
+        g_snap_capture = 0;
+        transition_open_capture(st, b->fly_ps.cairo,
+                                b->scale ? b->scale : 1);
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        if (transition_draw_snapshot(cr, st)) {
+            g_object_unref(pl);
+            cairo_surface_flush(b->fly_ps.cairo);
+            fly_commit(b);
+            return;
+        }
+    }
 
     int translated = transition_begin_frame(cr, &g_fly_trans);
     flyout_draw(cr, pl);
@@ -18345,7 +18526,7 @@ flyout_surface_create(struct bar *b, int width, int height)
     {
         int tip_only = flyout_tip_only();
         b->fly_ps.grabbed = !tip_only;
-        if (!tip_only && g_pointer.last_serial && g_wl.seat)
+        if (!tip_only && g_wl.seat)
             xdg_popup_grab(b->fly_ps.popup, g_wl.seat, g_pointer.last_serial);
     }
 
@@ -18492,6 +18673,7 @@ osk_surface_render(struct bar *b)
     cairo_restore(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
+    transition_open_stale(&g_osk_trans);
     if (transition_draw_snapshot(cr, &g_osk_trans)) {
         cairo_surface_flush(b->osk_ps.cairo);
         osk_commit(b);
@@ -18505,6 +18687,30 @@ osk_surface_render(struct bar *b)
         return;
     }
     layout_set_font_size(pl, FONT_SIZE);
+
+    /* Snapshot the opening rise, but not while the keyboard also slides
+     * sideways (osk_x_tick moves g_osk.x independently of the transition and
+     * would freeze inside the cached frame; a later x start bumps the epoch
+     * and drops the snapshot anyway). */
+    if (g_osk_trans.active && !g_osk_trans.closing &&
+        !g_osk_trans.snap_blocked && !g_osk_trans.snapshot && !g_osk.x_src) {
+        cairo_save(cr);
+        osk_draw(cr, pl);
+        cairo_restore(cr);
+        transition_open_capture(&g_osk_trans, b->osk_ps.cairo,
+                                b->scale ? b->scale : 1);
+        cairo_save(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        if (transition_draw_snapshot(cr, &g_osk_trans)) {
+            g_object_unref(pl);
+            cairo_surface_flush(b->osk_ps.cairo);
+            osk_commit(b);
+            return;
+        }
+    }
 
     int translated = transition_begin_frame(cr, &g_osk_trans);
     osk_draw(cr, pl);
@@ -20357,6 +20563,8 @@ pointer_refresh_hover(void)
         g_bar.menu_ps.needs_render = 1;
     if (osk_changed && g_bar.osk_ps.popup)
         g_bar.osk_ps.needs_render = 1;
+    if (bar_changed || fly_changed || menu_changed || osk_changed)
+        content_epoch_bump();
 }
 
 static void
@@ -20467,6 +20675,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 {
     (void)data; (void)pointer; (void)time;
     g_pointer.last_serial = serial;
+    content_epoch_bump();
 
     if (shot_handle_button(button, state)) return;
 
@@ -21471,6 +21680,7 @@ pointer_handle_axis(void *d, struct wl_pointer *p, uint32_t t,
 {
     (void)d; (void)p; (void)t;
     if (a != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
+    content_epoch_bump();
     double delta = wl_fixed_to_double(v);
 
     int on_bar = on_bar_surface();
@@ -21679,6 +21889,7 @@ keyboard_handle_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     xkb_state_update_key(g_wl.xkb_state, code,
         state == WL_KEYBOARD_KEY_STATE_PRESSED ? XKB_KEY_DOWN : XKB_KEY_UP);
     if (state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    content_epoch_bump();
 
     xkb_keysym_t sym = xkb_state_key_get_one_sym(g_wl.xkb_state, code);
     if (g_shot.active) {
