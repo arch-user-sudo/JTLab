@@ -216,12 +216,38 @@ struct shm_pool {
     void *data;
     struct wl_shm_pool *wl_pool;
     struct wl_buffer *buffer;
+    /* Double buffering for animated surfaces: the mapping holds two halves
+     * and each half gets its own wl_buffer, so the compositor can keep
+     * presenting the previous frame while the next one is drawn. The cairo
+     * surface spans both halves and each frame is drawn offset into one of
+     * them (surf_half_begin), which keeps every context-keyed cache warm.
+     * half == 0 means single-buffered (buffer is the only one used). */
+    struct wl_buffer *buffer2;
+    size_t half;
+    int busy[2];      /* half still held by the compositor */
+    int cur;          /* half being drawn / last presented */
+};
+
+static void
+buffer_release(void *data, struct wl_buffer *wl_buffer)
+{
+    (void)wl_buffer;
+    int *busy = data;
+    *busy = 0;
+}
+
+static const struct wl_buffer_listener buffer_listener = {
+    .release = buffer_release,
 };
 
 static void
 shm_pool_cleanup(struct shm_pool *p)
 {
     if (p->buffer) { wl_buffer_destroy(p->buffer); p->buffer = NULL; }
+    if (p->buffer2) { wl_buffer_destroy(p->buffer2); p->buffer2 = NULL; }
+    p->busy[0] = p->busy[1] = 0;
+    p->cur = 0;
+    p->half = 0;
     if (p->wl_pool) { wl_shm_pool_destroy(p->wl_pool); p->wl_pool = NULL; }
     if (p->data && p->data != MAP_FAILED) { munmap(p->data, p->size); p->data = NULL; }
     if (p->fd >= 0) { close(p->fd); p->fd = -1; }
@@ -236,6 +262,9 @@ static void
 shm_pool_release_buffer(struct shm_pool *p)
 {
     if (p->buffer) { wl_buffer_destroy(p->buffer); p->buffer = NULL; }
+    if (p->buffer2) { wl_buffer_destroy(p->buffer2); p->buffer2 = NULL; }
+    p->busy[0] = p->busy[1] = 0;
+    p->cur = 0;
 }
 
 static int
@@ -314,6 +343,38 @@ pool_cairo_init(struct shm_pool *pool, cairo_surface_t **sf, cairo_t **cr,
     }
     *cr = cairo_create(*sf);
     cairo_scale(*cr, scale, scale);
+}
+
+/* Double-buffered pools map two halves and the cairo surface spans both.
+ * A frame is clipped to its half and translated into it, so all drawing
+ * coordinates stay in logical surface space and the cairo_t never changes
+ * (context-keyed caches stay warm). Returns a token for surf_half_end();
+ * single-buffered pools return 0 and draw straight to the surface. */
+static int
+surf_half_begin(struct shm_pool *p, cairo_t *cr, int w, int h)
+{
+    if (!p->half) return 0;
+    int half = p->cur ? 0 : 1;   /* alternate away from the last presented */
+    if (p->busy[half]) half = 1 - half;
+    p->cur = half;
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, (double)half * h, w, h);
+    cairo_clip(cr);
+    cairo_translate(cr, 0, (double)half * h);
+    return 1;
+}
+
+static void
+surf_half_end(cairo_t *cr, int token)
+{
+    if (token) cairo_restore(cr);
+}
+
+/* Logical y of the half a frame is drawn into (0 for single buffering). */
+static int
+shm_pool_draw_y(const struct shm_pool *p, int h)
+{
+    return p->half ? p->cur * h : 0;
 }
 
 struct surf_commit {
@@ -3985,12 +4046,14 @@ transition_draw_snapshot(cairo_t *cr, struct transition *t)
  * the epoch, so the ease itself never invalidates the snapshot. */
 
 /* Capture the resting frame for an open ease. The surface must already show
- * the panel at rest (no translation applied). */
+ * the panel at rest (no translation applied). src_y/src_h select the half of a
+ * double-buffered surface being drawn: the snapshot covers just that half. */
 static void
-transition_open_capture(struct transition *t, cairo_surface_t *surface, int scale)
+transition_open_capture(struct transition *t, cairo_surface_t *surface,
+                        int scale, int src_y, int src_h)
 {
     int w = cairo_image_surface_get_width(surface);
-    int h = cairo_image_surface_get_height(surface);
+    int h = src_h;
     if (w <= 0 || h <= 0) return;
     cairo_surface_flush(surface);
     cairo_surface_t *snap =
@@ -4000,7 +4063,7 @@ transition_open_capture(struct transition *t, cairo_surface_t *surface, int scal
         return;
     }
     cairo_t *sc = cairo_create(snap);
-    cairo_set_source_surface(sc, surface, 0, 0);
+    cairo_set_source_surface(sc, surface, 0, -src_y);
     cairo_set_operator(sc, CAIRO_OPERATOR_SOURCE);
     cairo_paint(sc);
     cairo_destroy(sc);
@@ -17614,16 +17677,21 @@ surf_commit(struct surf_commit *c)
     int phys_w = c->width * scale;
     int phys_h = c->height * scale;
     int stride = cairo_image_surface_get_stride(c->cairo);
-    if (!c->pool->buffer) {
-        c->pool->buffer = shm_pool_create_buffer(c->pool, phys_w, phys_h,
-                                                 stride, WL_SHM_FORMAT_ARGB8888);
-        if (!c->pool->buffer) return;
+    struct shm_pool *p = c->pool;
+    int idx = p->half ? p->cur : 0;
+    struct wl_buffer **slot = idx ? &p->buffer2 : &p->buffer;
+    if (!*slot) {
+        *slot = wl_shm_pool_create_buffer(p->wl_pool, idx ? (int)p->half : 0,
+                                         phys_w, phys_h, stride,
+                                         WL_SHM_FORMAT_ARGB8888);
+        if (!*slot) return;
+        wl_buffer_add_listener(*slot, &buffer_listener, &p->busy[idx]);
     }
     if (*c->frame_cb) { wl_callback_destroy(*c->frame_cb); *c->frame_cb = NULL; }
     *c->frame_cb = wl_surface_frame(c->surface);
     if (!*c->frame_cb) return;  /* surface is gone; don't attach or commit */
     wl_surface_set_buffer_scale(c->surface, scale);
-    wl_surface_attach(c->surface, c->pool->buffer, 0, 0);
+    wl_surface_attach(c->surface, *slot, 0, 0);
     if (c->damage_valid) {
         wl_surface_damage_buffer(c->surface,
                                  c->damage_x * scale, c->damage_y * scale,
@@ -17634,6 +17702,7 @@ surf_commit(struct surf_commit *c)
 
     wl_callback_add_listener(*c->frame_cb, c->listener, c->listener_data);
     *c->frame_pending = 1;
+    p->busy[idx] = 1;
 
     wl_surface_commit(c->surface);
 }
@@ -17690,7 +17759,8 @@ static const struct wl_callback_listener frame_listener = {
 static void
 bar_anim_frame(struct bar *b)
 {
-    if (!b->configured || b->frame_pending || !b->pool.buffer) return;
+    if (!b->configured || b->frame_pending ||
+        (!b->pool.buffer && !b->pool.buffer2)) return;
     surf_frame_pulse(b->surface, &b->frame_cb, &b->frame_pending,
                      &b->frame_since_us, &frame_listener, b);
 }
@@ -17815,13 +17885,15 @@ popup_surface_size_alloc(struct popup_surface *ps, int width, int height)
     if (ps->cr) { cairo_destroy(ps->cr); ps->cr = NULL; }
     SURFACE_CLEAR(ps->cairo);
     size_t buf_size = (size_t)stride * (size_t)phys_h;
-    if (shm_pool_ensure(&ps->pool, buf_size) < 0) {
+    /* Two halves: one presented while the other is drawn. */
+    if (shm_pool_ensure(&ps->pool, buf_size * 2) < 0) {
         ps->surf_configured = 0;
         ps->needs_render = 0;
         return;
     }
+    ps->pool.half = buf_size;
     pool_cairo_init(&ps->pool, &ps->cairo, &ps->cr,
-                    phys_w, phys_h, stride, scale);
+                    phys_w, phys_h * 2, stride, scale);
 }
 
 static void
@@ -17985,6 +18057,10 @@ menu_surface_render(struct bar *b)
     if (!b->menu_ps.surf_configured || !b->menu_ps.cr) return;
 
     cairo_t *cr = b->menu_ps.cr;
+    int scale = b->scale ? b->scale : 1;
+    int wrapped = surf_half_begin(&b->menu_ps.pool, cr,
+                                  b->menu_ps.surf_width,
+                                  b->menu_ps.surf_height);
     transition_capture_pending(&g_menu_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -17996,14 +18072,14 @@ menu_surface_render(struct bar *b)
     if (transition_draw_snapshot(cr, &g_menu_trans)) {
         cairo_surface_flush(b->menu_ps.cairo);
         menu_commit(b);
-        return;
+        goto out;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
         cairo_surface_flush(b->menu_ps.cairo);
         menu_commit(b);
-        return;
+        goto out;
     }
     layout_set_font_size(pl, FONT_SIZE);
 
@@ -18015,8 +18091,10 @@ menu_surface_render(struct bar *b)
         cairo_save(cr);
         menu_draw(cr, pl, g_bar.menu_height);
         cairo_restore(cr);
-        transition_open_capture(&g_menu_trans, b->menu_ps.cairo,
-                                b->scale ? b->scale : 1);
+        transition_open_capture(&g_menu_trans, b->menu_ps.cairo, scale,
+                                shm_pool_draw_y(&b->menu_ps.pool,
+                                                b->menu_ps.surf_height) * scale,
+                                b->menu_ps.surf_height * scale);
         /* Re-clear: the blit must not composite over the resting frame
          * that was just drawn to capture it. */
         cairo_save(cr);
@@ -18028,7 +18106,7 @@ menu_surface_render(struct bar *b)
             g_object_unref(pl);
             cairo_surface_flush(b->menu_ps.cairo);
             menu_commit(b);
-            return;
+            goto out;
         }
     }
 
@@ -18040,6 +18118,8 @@ menu_surface_render(struct bar *b)
 
     cairo_surface_flush(b->menu_ps.cairo);
     menu_commit(b);
+out:
+    surf_half_end(cr, wrapped);
 }
 
 static void
@@ -18428,6 +18508,9 @@ flyout_surface_render(struct bar *b)
     if (!b->fly_ps.surf_configured || !b->fly_ps.cr) return;
 
     cairo_t *cr = b->fly_ps.cr;
+    int scale = b->scale ? b->scale : 1;
+    int wrapped = surf_half_begin(&b->fly_ps.pool, cr,
+                                  b->fly_ps.surf_width, b->fly_ps.surf_height);
     transition_capture_pending(&g_fly_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -18441,19 +18524,19 @@ flyout_surface_render(struct bar *b)
     if (transition_draw_snapshot(cr, &g_fly_trans)) {
         cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
-        return;
+        goto out;
     }
     if (st && st != &g_fly_trans && transition_draw_snapshot(cr, st)) {
         cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
-        return;
+        goto out;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
         cairo_surface_flush(b->fly_ps.cairo);
         fly_commit(b);
-        return;
+        goto out;
     }
     layout_set_font_size(pl, FONT_SIZE);
 
@@ -18463,8 +18546,10 @@ flyout_surface_render(struct bar *b)
         flyout_draw(cr, pl);
         cairo_restore(cr);
         g_snap_capture = 0;
-        transition_open_capture(st, b->fly_ps.cairo,
-                                b->scale ? b->scale : 1);
+        transition_open_capture(st, b->fly_ps.cairo, scale,
+                                shm_pool_draw_y(&b->fly_ps.pool,
+                                                b->fly_ps.surf_height) * scale,
+                                b->fly_ps.surf_height * scale);
         cairo_save(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         cairo_paint(cr);
@@ -18474,7 +18559,7 @@ flyout_surface_render(struct bar *b)
             g_object_unref(pl);
             cairo_surface_flush(b->fly_ps.cairo);
             fly_commit(b);
-            return;
+            goto out;
         }
     }
 
@@ -18486,6 +18571,8 @@ flyout_surface_render(struct bar *b)
 
     cairo_surface_flush(b->fly_ps.cairo);
     fly_commit(b);
+out:
+    surf_half_end(cr, wrapped);
 }
 
 static void
@@ -18666,6 +18753,9 @@ osk_surface_render(struct bar *b)
     if (!b->osk_ps.surf_configured || !b->osk_ps.cr) return;
 
     cairo_t *cr = b->osk_ps.cr;
+    int scale = b->scale ? b->scale : 1;
+    int wrapped = surf_half_begin(&b->osk_ps.pool, cr,
+                                  b->osk_ps.surf_width, b->osk_ps.surf_height);
     transition_capture_pending(&g_osk_trans);
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
@@ -18677,14 +18767,14 @@ osk_surface_render(struct bar *b)
     if (transition_draw_snapshot(cr, &g_osk_trans)) {
         cairo_surface_flush(b->osk_ps.cairo);
         osk_commit(b);
-        return;
+        goto out;
     }
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
         cairo_surface_flush(b->osk_ps.cairo);
         osk_commit(b);
-        return;
+        goto out;
     }
     layout_set_font_size(pl, FONT_SIZE);
 
@@ -18697,8 +18787,10 @@ osk_surface_render(struct bar *b)
         cairo_save(cr);
         osk_draw(cr, pl);
         cairo_restore(cr);
-        transition_open_capture(&g_osk_trans, b->osk_ps.cairo,
-                                b->scale ? b->scale : 1);
+        transition_open_capture(&g_osk_trans, b->osk_ps.cairo, scale,
+                                shm_pool_draw_y(&b->osk_ps.pool,
+                                                b->osk_ps.surf_height) * scale,
+                                b->osk_ps.surf_height * scale);
         cairo_save(cr);
         cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
         cairo_paint(cr);
@@ -18708,7 +18800,7 @@ osk_surface_render(struct bar *b)
             g_object_unref(pl);
             cairo_surface_flush(b->osk_ps.cairo);
             osk_commit(b);
-            return;
+            goto out;
         }
     }
 
@@ -18720,6 +18812,8 @@ osk_surface_render(struct bar *b)
 
     cairo_surface_flush(b->osk_ps.cairo);
     osk_commit(b);
+out:
+    surf_half_end(cr, wrapped);
 }
 
 static void
@@ -19162,7 +19256,10 @@ flyout_update_size(struct bar *b)
 static void
 bar_render(struct bar *b)
 {
+    int wrapped = (b->configured && b->cr)
+        ? surf_half_begin(&b->pool, b->cr, b->width, b->height) : 0;
     bar_draw(b);
+    surf_half_end(b->cr, wrapped);
 #ifdef JTLAB_DEBUG
     const char *dump = getenv("JTLAB_DUMP");
     if (dump && !getenv("JTLAB_DUMPED") && b->configured) {
@@ -19237,7 +19334,7 @@ bar_render(struct bar *b)
         bar_update_size(b);
         if (b->menu_open) {
             menu_surface_create(b);
-            menu_surface_size_alloc(b, b->width, b->menu_height);
+            popup_surface_size_alloc(&b->menu_ps, b->width, b->menu_height);
             b->menu_ps.surf_configured = 1;
             b->menu_ps.needs_render = 1;
             menu_surface_render(&g_bar);
@@ -19265,7 +19362,8 @@ bar_render(struct bar *b)
             fwrite(&pw, sizeof(int), 1, f);
             fwrite(&ph, sizeof(int), 1, f);
             fwrite(&stride, sizeof(int), 1, f);
-            fwrite(b->pool.data, 1, (size_t)stride * ph, f);
+            fwrite((char *)b->pool.data + (size_t)b->pool.cur * b->pool.half,
+                   1, (size_t)stride * ph, f);
             fclose(f);
         }
         if (b->menu_open && b->menu_ps.cairo) {
@@ -19280,7 +19378,9 @@ bar_render(struct bar *b)
                 fwrite(&mpw, sizeof(int), 1, mf);
                 fwrite(&mph, sizeof(int), 1, mf);
                 fwrite(&mstride, sizeof(int), 1, mf);
-                fwrite(b->menu_ps.pool.data, 1, (size_t)mstride * mph, mf);
+                fwrite((char *)b->menu_ps.pool.data +
+                       (size_t)b->menu_ps.pool.cur * b->menu_ps.pool.half,
+                       1, (size_t)mstride * mph, mf);
                 fclose(mf);
             }
         }
@@ -19302,11 +19402,13 @@ bar_reinit_shm(struct bar *b, int w, int h, int scale)
 
     if (b->cr) { cairo_destroy(b->cr); b->cr = NULL; }
     SURFACE_CLEAR(b->cairo);
-    if (shm_pool_init(&b->pool, buf_size) < 0) {
+    /* Two halves: one presented while the other is drawn. */
+    if (shm_pool_init(&b->pool, buf_size * 2) < 0) {
         b->needs_render = 0;
         return 0;
     }
-    pool_cairo_init(&b->pool, &b->cairo, &b->cr, phys_w, phys_h, stride, scale);
+    b->pool.half = buf_size;
+    pool_cairo_init(&b->pool, &b->cairo, &b->cr, phys_w, phys_h * 2, stride, scale);
     b->resize_pending = 1;
     g_box.resize_at_ms = now_ms();
     return 1;
@@ -19336,7 +19438,10 @@ bar_update_size(struct bar *b)
         b->prev_height = total;
     }
 
+    int wrapped = (b->configured && b->cr)
+        ? surf_half_begin(&b->pool, b->cr, b->width, b->height) : 0;
     bar_draw(b);
+    surf_half_end(b->cr, wrapped);
     bar_commit(b);
     b->needs_render = 0;
 }
@@ -23093,13 +23198,15 @@ main_loop(void)
          * the loop parks with the surface's callback left pending and
          * hover/live-preview repaints never draw. */
         if (g_bar.fly_ps.popup && g_bar.fly_ps.surf_configured &&
-            g_bar.fly_ps.pool.buffer && !g_bar.fly_ps.frame_pending)
+            (g_bar.fly_ps.pool.buffer || g_bar.fly_ps.pool.buffer2) &&
+            !g_bar.fly_ps.frame_pending)
             surf_frame_pulse(g_bar.fly_ps.surface, &g_bar.fly_ps.frame_cb,
                              &g_bar.fly_ps.frame_pending,
                              &g_bar.fly_ps.frame_since_us,
                              &popup_frame_listener, &g_bar.fly_ps);
         if (g_bar.menu_ps.popup && g_bar.menu_ps.surf_configured &&
-            g_bar.menu_ps.pool.buffer && !g_bar.menu_ps.frame_pending)
+            (g_bar.menu_ps.pool.buffer || g_bar.menu_ps.pool.buffer2) &&
+            !g_bar.menu_ps.frame_pending)
             surf_frame_pulse(g_bar.menu_ps.surface, &g_bar.menu_ps.frame_cb,
                              &g_bar.menu_ps.frame_pending,
                              &g_bar.menu_ps.frame_since_us,
