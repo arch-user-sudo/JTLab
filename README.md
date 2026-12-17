@@ -20,7 +20,7 @@ A lightweight, highly configurable Wayland status bar for wlroots-based composit
 
 ### Window Management
 - **Taskbar** showing running Wayland windows via `wlr-foreign-toplevel-management`
-- **Window grouping** - click grouped apps to see all windows in that group
+- **Window grouping** - hover or click a running app to see all its windows in a preview popup (a single window gets a preview too)
 - **Active window highlighting**
 - **Workspace indicator** with workspace popup and switching support via `ext-workspace-v1`
 - **Workspace quick actions**: native screenshot (drag out a region, or click for the whole output), screen recording, lock, calculator, terminal shortcuts, etc. Screenshots are captured with `wlr-screencopy` and saved to `~/Screenshots` without external tools.

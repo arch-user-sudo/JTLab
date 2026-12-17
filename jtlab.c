@@ -561,7 +561,12 @@ struct hover_delay {
     AnimSrc *anim_src;      /* 150ms reveal, ticked on the frame clock */
     _Atomic int *needs_render; /* surface this tooltip is drawn on */
     int64_t show_us;
+    /* Optional: consume the target instead of showing a tooltip. Returns
+     * nonzero when it handled the hover (e.g. opened a preview popup). */
+    int (*fire)(int target);
 };
+
+static int bar_app_tip_fire(int target);
 
 struct power_menu {
     int hover;
@@ -575,6 +580,7 @@ static struct power_menu g_pmenu = {
 static struct hover_delay g_bar_app_tip = {
     .target = -1,
     .needs_render = &g_bar.fly_ps.needs_render,
+    .fire = bar_app_tip_fire,
 };
 
 struct sys_stats {
@@ -689,6 +695,13 @@ struct group_popup {
     int hover_idx;
     int hover_close;
     int focus_on_leave_idx;
+    /* Opened by hovering an app icon (not a click): takes no xdg_popup grab
+     * and goes away once the pointer leaves the bar and the popup. hover_src
+     * is the bar target that opened it, in the bar_app_tip encoding (pinned
+     * index, or 10000 + taskbar group index). */
+    int hover_opened;
+    int hover_src;
+    guint hover_close_timer;
     struct gpopup_preview *previews[MAX_WINDOWS_PER_GROUP];
     double anim_x, anim_w, anim_h, anim_scroll;
     double anim_target_x, anim_target_w, anim_target_h, anim_target_scroll;
@@ -707,7 +720,7 @@ struct group_popup {
 #define GPOPUP_PREVIEW_ICON 48
 #define GPOPUP_PREVIEW_GAP 8
 
-static struct group_popup g_gpopup = { 0 };
+static struct group_popup g_gpopup = { .hover_src = -1 };
 
 struct close_popup {
     int open;
@@ -2229,6 +2242,7 @@ pinned_recalc_layout(void)
 }
 
 static void gpopup_close(void);
+static void gpopup_hover_close_cancel(void);
 static void gpopup_close_window(int idx);
 static void cpop_clear_hover(void);
 static void cpop_open(int app_idx, int window_idx, double x);
@@ -7075,6 +7089,8 @@ gpopup_open(int group_idx, double x)
     for (int i = 0; i < n; i++) windows[i] = g->windows[i];
     gpopup_fill_preview(g->n_windows, windows, NULL, x + g->w / 2.0, 0);
     hover_delay_set(&g_bar_app_tip, -1, 0);
+    g_gpopup.hover_opened = 0;
+    g_gpopup.hover_src = -1;
 }
 
 static void
@@ -7083,10 +7099,12 @@ gpopup_open_pinned(int pinned_idx, double x)
     const struct app_entry *a = &g_app.apps[g_app.pinned[pinned_idx]];
     int windows[MAX_WINDOWS_PER_GROUP];
     int count = windows_of_app(a, windows, MAX_WINDOWS_PER_GROUP);
-    if (count < 2) return;
+    if (count < 1) return;
     close_siblings_for_popup();
     gpopup_fill_preview(count, windows, NULL, x + g_box.pl[pinned_idx].w / 2.0, 0);
     hover_delay_set(&g_bar_app_tip, -1, 0);
+    g_gpopup.hover_opened = 0;
+    g_gpopup.hover_src = -1;
 }
 
 static void
@@ -7241,6 +7259,9 @@ gpopup_close(void)
 {
     if (!g_gpopup.open) return;
     gpopup_anim_stop();
+    gpopup_hover_close_cancel();
+    g_gpopup.hover_opened = 0;
+    g_gpopup.hover_src = -1;
     g_gpopup.open = 0;
     g_gpopup.scroll_drag = 0;
     gpopup_clear_hover();
@@ -7412,6 +7433,10 @@ gpopup_open_jk_preview(void)
           g_gpopup.focus_on_leave_idx >= 0))
         close_siblings_for_popup();
     gpopup_fill_preview(count, windows, ext_windows, g_bar.width / 2.0, 1);
+    /* The all-windows preview is keyboard-driven and grabbed: it is not the
+     * hover preview, so drop any hover ownership a predecessor had. */
+    g_gpopup.hover_opened = 0;
+    g_gpopup.hover_src = -1;
     g_gpopup.hover_idx = 0;
     int sel = -1;
     if (prev_ext >= 0) {
@@ -15443,6 +15468,21 @@ flyout_tip_only(void)
            !g_calpop.open && !g_wlp.open && !g_wxpop.open;
 }
 
+/* Soft popups: the only thing on the strip is a hint that should not take an
+ * xdg_popup grab -- the bar-app tooltip, or the group preview opened by
+ * hovering an app icon (it must not steal keyboard focus from the app the
+ * user is working in, and it dismisses itself when the pointer leaves). */
+static int
+flyout_soft_only(void)
+{
+    if (g_gpopup.open && g_gpopup.hover_opened) {
+        return !g_cpop.open && !g_volpop.open && !g_tm.open &&
+               !g_wspop.open && !g_npop.open && !g_calpop.open &&
+               !g_wlp.open && !g_wxpop.open;
+    }
+    return flyout_tip_only();
+}
+
 static int
 flyout_other_height(void)
 {
@@ -18436,9 +18476,11 @@ static void
 flyout_on_popup_done(struct popup_surface *ps)
 {
     struct bar *b = &g_bar;
-    /* A tooltip-only no-grab popup should never get a done event in normal
-     * flow, but if the compositor dismisses it, just tear it down. */
-    if (flyout_tip_only()) {
+    /* A soft (no-grab) hint should never get a done event in normal flow,
+     * but if the compositor dismisses it, just tear it down. */
+    if (flyout_soft_only()) {
+        if (g_gpopup.open && g_gpopup.hover_opened)
+            gpopup_close();
         if (b->fly_ps.popup)
             flyout_surface_destroy(b);
         return;
@@ -18622,9 +18664,9 @@ flyout_surface_create(struct bar *b, int width, int height)
      * reject a grab that arrives before get_popup(). */
     zwlr_layer_surface_v1_get_popup(b->layer_surface, b->fly_ps.popup);
     {
-        int tip_only = flyout_tip_only();
-        b->fly_ps.grabbed = !tip_only;
-        if (!tip_only && g_wl.seat)
+        int soft_only = flyout_soft_only();
+        b->fly_ps.grabbed = !soft_only;
+        if (!soft_only && g_wl.seat)
             xdg_popup_grab(b->fly_ps.popup, g_wl.seat, g_pointer.last_serial);
     }
 
@@ -19224,8 +19266,8 @@ flyout_update_size(struct bar *b)
     }
 
     {
-        int tip_only = flyout_tip_only();
-        int need_grab = !tip_only;
+        int soft_only = flyout_soft_only();
+        int need_grab = !soft_only;
         if (need_grab != b->fly_ps.grabbed) {
             flyout_surface_destroy(b);
             flyout_surface_create(b, b->width, create_h);
@@ -20344,6 +20386,47 @@ gpopup_hover_refresh(int on_bar)
     return old_idx != g_gpopup.hover_idx || old_close != g_gpopup.hover_close;
 }
 
+/* A hover-opened group preview has no xdg_popup grab, so nothing dismisses it
+ * for us: close it once the pointer has left both the bar and the strip. The
+ * short grace period lets the pointer cross from the bar icon onto the popup
+ * (leave arrives before enter) without tearing it down mid-way. */
+static gboolean
+gpopup_hover_close_fire(gpointer data)
+{
+    (void)data;
+    g_gpopup.hover_close_timer = 0;
+    if (!g_gpopup.open || !g_gpopup.hover_opened)
+        return G_SOURCE_REMOVE;
+    if (on_bar_surface() || on_flyout_surface())
+        return G_SOURCE_REMOVE;
+    gpopup_close();
+    render_request();
+    return G_SOURCE_REMOVE;
+}
+
+static void
+gpopup_hover_close_schedule(void)
+{
+    if (!g_gpopup.open || !g_gpopup.hover_opened || g_gpopup.hover_close_timer)
+        return;
+    if (!g_sni.glib_ctx) return;
+    GSource *src = g_timeout_source_new(120);
+    g_source_set_callback(src, gpopup_hover_close_fire, NULL, NULL);
+    g_gpopup.hover_close_timer = g_source_attach(src, g_sni.glib_ctx);
+    g_source_unref(src);
+}
+
+static void
+gpopup_hover_close_cancel(void)
+{
+    if (!g_gpopup.hover_close_timer) return;
+    GSource *s = g_sni.glib_ctx ?
+        g_main_context_find_source_by_id(g_sni.glib_ctx,
+                                         g_gpopup.hover_close_timer) : NULL;
+    if (s) g_source_destroy(s);
+    g_gpopup.hover_close_timer = 0;
+}
+
 static int
 volpop_hover_refresh(int on_bar)
 {
@@ -20435,6 +20518,12 @@ hover_delay_fire(void *data)
 {
     struct hover_delay *d = data;
     d->timer = 0;
+    if (d->fire && d->fire(d->target)) {
+        /* The callback replaced the tooltip with a popup (or the popup was
+         * already showing); nothing left to reveal. */
+        d->target = -1;
+        return G_SOURCE_REMOVE;
+    }
     d->shown = 1;
     d->show_us = g_get_monotonic_time();
     if (d->anim_src) {
@@ -20559,15 +20648,33 @@ bar_hover_refresh(int on_bar, int on_fly)
         was_tiling_hover = g_pointer.hover_tiling;
     }
     {
-        int tip_target = -1;
+        int hover_target = -1;
         if (g_pointer.hover_pinned_idx >= 0)
-            tip_target = g_pointer.hover_pinned_idx;
+            hover_target = g_pointer.hover_pinned_idx;
         else if (g_pointer.hover_taskbar_idx >= 0)
-            tip_target = 10000 + g_pointer.hover_taskbar_idx;
+            hover_target = 10000 + g_pointer.hover_taskbar_idx;
+
+        /* A hover-opened group preview follows the pointer: cancel its
+         * pending dismissal while the pointer is on our surfaces, drop it as
+         * soon as the hover moves to another item, and let it close once the
+         * pointer is gone from both the bar and the popup. */
+        if (g_gpopup.open && g_gpopup.hover_opened) {
+            if (on_bar || on_fly) {
+                gpopup_hover_close_cancel();
+                if (on_bar && hover_target != g_gpopup.hover_src)
+                    gpopup_close();
+            } else {
+                gpopup_hover_close_schedule();
+            }
+        }
+
+        int tip_target = hover_target;
         if (tip_target >= 0 && g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
             g_gpopup.focus_on_leave_idx < 0) {
             int same = 0;
-            if (tip_target < 10000) {
+            if (g_gpopup.hover_opened && g_gpopup.hover_src == tip_target) {
+                same = 1;
+            } else if (tip_target < 10000) {
                 int pi = tip_target;
                 if (pi < g_app.n_pinned && g_app.pinned[pi] < g_app.n_apps) {
                     int wins[MAX_WINDOWS_PER_GROUP];
@@ -20587,9 +20694,9 @@ bar_hover_refresh(int on_bar, int on_fly)
             }
             if (same) tip_target = -1;
         }
-        /* Hovering a grouped/pinned app with several windows: capture
-         * its previews now, so the click that opens the panel draws
-         * thumbnails on the first animated frame. */
+        /* Hovering a grouped/pinned app: capture its previews now, so the
+         * hover-opened panel (or the click that opens it) draws thumbnails
+         * on the first animated frame. */
         if (tip_target >= 0 && tip_target != g_bar_app_tip.target) {
             if (tip_target < 10000) {
                 int pi = tip_target;
@@ -20598,14 +20705,14 @@ bar_hover_refresh(int on_bar, int on_fly)
                     int wins[MAX_WINDOWS_PER_GROUP];
                     int count = windows_of_app(&g_app.apps[g_app.pinned[pi]],
                                                wins, MAX_WINDOWS_PER_GROUP);
-                    if (count > 1)
+                    if (count > 0)
                         gpopup_preview_preload_wlr(wins, count, 1);
                 }
             } else {
                 int gi = tip_target - 10000;
                 if (gi >= 0 && gi < g_box.n_taskbar_groups) {
                     struct taskbar_group *g = &g_box.taskbar_groups[gi];
-                    if (g->n_windows > 1)
+                    if (g->n_windows > 0)
                         gpopup_preview_preload_wlr(g->windows, g->n_windows, 1);
                 }
             }
@@ -20854,9 +20961,11 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                             }
                         } else {
                             if (g_bar.menu_open) menu_close(&g_bar);
-                            if (count == 1)
+                            if (count == 1) {
+                                if (g_gpopup.open && g_gpopup.hover_opened)
+                                    gpopup_close();
                                 zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
-                            else
+                            } else
                                 run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
                         }
                         return;
@@ -21265,6 +21374,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             } else if (button == BTN_LEFT) {
                 if (g->n_windows == 1) {
                     if (g_bar.menu_open) menu_close(&g_bar);
+                    if (g_gpopup.open && g_gpopup.hover_opened) gpopup_close();
                     zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[g->windows[0]].handle, g_wl.seat);
                 } else {
                     if (g_bar.menu_open) menu_close(&g_bar);
@@ -21552,6 +21662,55 @@ dnd_activate_target(void)
             zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[tl].handle,
                                                      g_wl.seat);
     }
+}
+
+/* Hover delay callback for the bar's app items: instead of the window-title
+ * tooltip, show the grouped-window preview popup -- for a single window too.
+ * Returns nonzero when it took over, leaving the tooltip hidden. */
+static int
+bar_app_tip_fire(int target)
+{
+    if (target < 0) return 0;
+    /* Don't replace something the user has open, and don't fight a drag. */
+    if (g_bar.menu_open || g_ctx.open || g_dnd.active ||
+        g_pointer.bar_drag_idx >= 0 || g_pointer.mid_drag_idx >= 0)
+        return 0;
+    if (g_cpop.open || g_volpop.open || g_tm.open || g_wspop.open ||
+        g_npop.open || g_calpop.open || g_wlp.open || g_wxpop.open)
+        return 0;
+    if (g_gpopup.open) {
+        /* Already previewing this target from hover: keep it, don't refill
+         * (a refill would restart the card animation every delay period). */
+        if (g_gpopup.hover_opened && g_gpopup.hover_src == target)
+            return 1;
+        /* A clicked-open popup, or the all-windows preview in its keyboard
+         * selection mode, owns the strip. */
+        if (!g_gpopup.hover_opened || g_gpopup.focus_on_leave_idx >= 0)
+            return 0;
+    }
+
+    if (target < 10000) {
+        int p = target;
+        if (p < 0 || p >= g_app.n_pinned || p >= g_box.n_pl) return 0;
+        int app_idx = g_app.pinned[p];
+        if (app_idx < 0 || app_idx >= g_app.n_apps) return 0;
+        int wins[MAX_WINDOWS_PER_GROUP];
+        int count = windows_of_app(&g_app.apps[app_idx], wins,
+                                   MAX_WINDOWS_PER_GROUP);
+        /* Not running: the app-name tooltip is still the useful hint. */
+        if (count < 1) return 0;
+        gpopup_open_pinned(p, g_box.pl[p].x);
+    } else {
+        int gi = target - 10000;
+        if (gi < 0 || gi >= g_box.n_taskbar_groups) return 0;
+        struct taskbar_group *g = &g_box.taskbar_groups[gi];
+        if (g->n_windows < 1) return 0;
+        gpopup_open(gi, g->x);
+    }
+    if (!g_gpopup.open) return 0;
+    g_gpopup.hover_opened = 1;
+    g_gpopup.hover_src = target;
+    return 1;
 }
 
 static gboolean
