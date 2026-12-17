@@ -3726,6 +3726,7 @@ struct transition {
     int snap_scale;
     cairo_surface_t *live_pending; /* not yet copied: source of the snapshot */
     int live_w, live_h;         /* device-pixel size of live_pending */
+    int live_src_y;             /* device-pixel y of the presented half */
     int snapshot_pending;       /* copy live_pending before next clear */
     int open_snap;          /* snapshot is resting content for an open ease */
     int snap_blocked;       /* content changed mid-ease: draw live until done */
@@ -3781,6 +3782,7 @@ transition_free_snapshot(struct transition *t)
     t->snapshot_pending = 0;
     t->live_pending = NULL;
     t->live_w = t->live_h = 0;
+    t->live_src_y = 0;
     if (t->snapshot) {
         cairo_surface_destroy(t->snapshot);
         t->snapshot = NULL;
@@ -3943,7 +3945,7 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
  * through `done`), 0 when it could not start. */
 static int
 transition_begin_close(struct transition *t, cairo_surface_t *live,
-                       int phys_w, int phys_h, int scale, double dist,
+                       int phys_w, int phys_h, int src_y, int scale, double dist,
                        _Atomic int *flag, void (*done)(void))
 {
     if (!live || phys_w <= 0 || phys_h <= 0) return 0;
@@ -3958,6 +3960,7 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->live_pending = live;
     t->live_w = phys_w;
     t->live_h = phys_h;
+    t->live_src_y = src_y;
     t->snapshot_pending = 1;
     t->snap_scale = scale ? scale : 1;
     t->flag = flag;
@@ -3990,8 +3993,10 @@ transition_capture_pending(struct transition *t)
     t->snapshot_pending = 0;
     cairo_surface_t *live = t->live_pending;
     int w = t->live_w, h = t->live_h;
+    int src_y = t->live_src_y;
     t->live_pending = NULL;
     t->live_w = t->live_h = 0;
+    t->live_src_y = 0;
     if (!live || w <= 0 || h <= 0) return;
     cairo_surface_t *snap =
         cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
@@ -4000,7 +4005,10 @@ transition_capture_pending(struct transition *t)
         return;
     }
     cairo_t *sc = cairo_create(snap);
-    cairo_set_source_surface(sc, live, 0, 0);
+    /* The live surface is double-buffered: it spans two halves and only the
+     * half presented last frame holds the frame being eased out. The caller
+     * recorded that half's device-pixel y when the close began. */
+    cairo_set_source_surface(sc, live, 0, -src_y);
     cairo_set_operator(sc, CAIRO_OPERATOR_SOURCE);
     cairo_paint(sc);
     cairo_destroy(sc);
@@ -6898,9 +6906,6 @@ toplevel_focus_seq(int idx)
     return g_toplevels[idx].focus_seq;
 }
 
-/* Sort a wlr index array most-recently-focused first. Insertion sort is
- * stable, so windows that have never been focused keep their original
- * announcement order and sit at the right-hand end. */
 /* Sort parallel wlr/ext index arrays most-recently-focused first. Insertion
  * sort is stable, so windows that have never been focused keep their original
  * announcement order and sit at the right-hand end. */
@@ -6923,19 +6928,35 @@ toplevel_sort_preview(int *wlr, int *ext, int n)
 static void
 gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int focus_on_leave)
 {
+    int n = count < MAX_WINDOWS_PER_GROUP ? count : MAX_WINDOWS_PER_GROUP;
+    if (n < 0) n = 0;
+    /* Pair every window with its capture handle while the arrays are still in
+     * the caller's order. Both toplevel protocols announce windows in the
+     * compositor's order, so windows that share a pid and a title (or have no
+     * title yet) pair with the right capture here. Sorting first reordered
+     * only the wlr side, so a card could draw one window's capture while its
+     * close button targeted another window of the same app. */
+    int ext_buf[MAX_WINDOWS_PER_GROUP];
+    if (!ext_windows) {
+        char used_ext[MAX_TOPLEVELS];
+        memset(used_ext, 0, sizeof(used_ext));
+        for (int i = 0; i < n; i++) {
+            int e = find_ext_toplevel_for_wlr(windows[i], used_ext);
+            ext_buf[i] = e;
+            if (e >= 0 && e < MAX_TOPLEVELS) used_ext[e] = 1;
+        }
+        ext_windows = ext_buf;
+    }
     /* Sort the caller's arrays in place so the final slot order is visible to
      * them too. Callers that map a slot back to a window (selection, close and
      * remap bookkeeping) need windows[i]/ext_windows[i] to describe slot i
      * exactly as it is stored in g_gpopup below. Sorting copies here used to
      * leave those callers working from the old order, which sent hover_idx to
      * the wrong card and paired the wrong capture buffer with a window. */
-    int n = count < MAX_WINDOWS_PER_GROUP ? count : MAX_WINDOWS_PER_GROUP;
-    if (n < 0) n = 0;
     toplevel_sort_preview(windows, ext_windows, n);
 
     int was_open = g_gpopup.open;
     int old_n = g_gpopup.n_windows;
-    int old_windows[MAX_WINDOWS_PER_GROUP];
     int old_ext[MAX_WINDOWS_PER_GROUP];
     struct gpopup_preview *old_previews[MAX_WINDOWS_PER_GROUP];
     int old_taken[MAX_WINDOWS_PER_GROUP];
@@ -6946,10 +6967,8 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
         old_taken[i] = 0;
         g_gpopup.previews[i] = NULL;
     }
-    for (int i = 0; i < old_n; i++) {
-        old_windows[i] = g_gpopup.windows[i];
+    for (int i = 0; i < old_n; i++)
         old_ext[i] = old_previews[i] ? old_previews[i]->ext_idx : -1;
-    }
 
     g_gpopup.open = 1;
     g_gpopup.mode = GPOPUP_PREVIEW;
@@ -6959,17 +6978,12 @@ gpopup_fill_preview(int count, int *windows, int *ext_windows, double cx, int fo
 
     int old_idx_map[MAX_WINDOWS_PER_GROUP];
     for (int i = 0; i < g_gpopup.n_windows; i++) {
-        int ext_idx = ext_windows ? ext_windows[i] : -1;
+        int ext_idx = ext_windows[i];
         int wlr_idx = windows[i];
         int old_i = -1;
         if (ext_idx >= 0) {
             for (int j = 0; j < old_n; j++) {
                 if (!old_taken[j] && old_ext[j] == ext_idx) { old_i = j; break; }
-            }
-        }
-        if (old_i < 0 && ext_idx < 0 && wlr_idx >= 0) {
-            for (int j = 0; j < old_n; j++) {
-                if (!old_taken[j] && old_windows[j] == wlr_idx) { old_i = j; break; }
             }
         }
         old_idx_map[i] = old_i;
@@ -7078,9 +7092,14 @@ static void close_all_popups(void);
 static void hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms);
 
 static void
-gpopup_open(int group_idx, double x)
+gpopup_open(int group_idx, double x, int hover_src)
 {
     close_siblings_for_popup();
+    /* Claim hover ownership before the surface is sized/created: the strip
+     * decides whether it can skip the xdg_popup grab from these flags, and a
+     * grab would steal keyboard focus from the active app. */
+    g_gpopup.hover_opened = hover_src >= 0;
+    g_gpopup.hover_src = hover_src;
     struct taskbar_group *g = &g_box.taskbar_groups[group_idx];
     /* gpopup_fill_preview() sorts its array in place; don't reorder the
      * taskbar group's persistent window list. */
@@ -7089,22 +7108,22 @@ gpopup_open(int group_idx, double x)
     for (int i = 0; i < n; i++) windows[i] = g->windows[i];
     gpopup_fill_preview(g->n_windows, windows, NULL, x + g->w / 2.0, 0);
     hover_delay_set(&g_bar_app_tip, -1, 0);
-    g_gpopup.hover_opened = 0;
-    g_gpopup.hover_src = -1;
 }
 
 static void
-gpopup_open_pinned(int pinned_idx, double x)
+gpopup_open_pinned(int pinned_idx, double x, int hover_src)
 {
     const struct app_entry *a = &g_app.apps[g_app.pinned[pinned_idx]];
     int windows[MAX_WINDOWS_PER_GROUP];
     int count = windows_of_app(a, windows, MAX_WINDOWS_PER_GROUP);
     if (count < 1) return;
     close_siblings_for_popup();
+    /* Claim hover ownership before the surface is sized/created: see
+     * gpopup_open(). */
+    g_gpopup.hover_opened = hover_src >= 0;
+    g_gpopup.hover_src = hover_src;
     gpopup_fill_preview(count, windows, NULL, x + g_box.pl[pinned_idx].w / 2.0, 0);
     hover_delay_set(&g_bar_app_tip, -1, 0);
-    g_gpopup.hover_opened = 0;
-    g_gpopup.hover_src = -1;
 }
 
 static void
@@ -19040,6 +19059,8 @@ osk_surface_close(struct bar *b)
         animating = transition_begin_close(&g_osk_trans, b->osk_ps.cairo,
                                            b->osk_ps.surf_width * scale,
                                            b->osk_ps.surf_height * scale,
+                                           shm_pool_draw_y(&b->osk_ps.pool,
+                                               b->osk_ps.surf_height) * scale,
                                            scale, b->osk_ps.surf_height,
                                            &b->osk_ps.needs_render,
                                            osk_close_done);
@@ -19168,6 +19189,8 @@ flyout_update_size(struct bar *b)
             if (transition_begin_close(&g_fly_trans, b->fly_ps.cairo,
                                        b->fly_ps.surf_width * scale,
                                        b->fly_ps.surf_height * scale,
+                                       shm_pool_draw_y(&b->fly_ps.pool,
+                                           b->fly_ps.surf_height) * scale,
                                        scale, dist,
                                        &b->fly_ps.needs_render,
                                        flyout_close_done)) {
@@ -19529,6 +19552,8 @@ menu_close(struct bar *b)
         animating = transition_begin_close(&g_menu_trans, b->menu_ps.cairo,
                                            b->menu_ps.surf_width * scale,
                                            b->menu_ps.surf_height * scale,
+                                           shm_pool_draw_y(&b->menu_ps.pool,
+                                               b->menu_ps.surf_height) * scale,
                                            scale, b->menu_ps.surf_height,
                                            &b->menu_ps.needs_render,
                                            menu_close_done);
@@ -20957,7 +20982,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
                                 gpopup_close();
                             } else {
-                                gpopup_open_pinned(pidx, g_box.pl[pidx].x);
+                                gpopup_open_pinned(pidx, g_box.pl[pidx].x, -1);
                             }
                         } else {
                             if (g_bar.menu_open) menu_close(&g_bar);
@@ -21381,7 +21406,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
                         gpopup_close();
                     } else {
-                        gpopup_open(gidx, g->x);
+                        gpopup_open(gidx, g->x, -1);
                     }
                 }
             }
@@ -21629,7 +21654,7 @@ dnd_activate_target(void)
             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
                 gpopup_close();
             } else {
-                gpopup_open_pinned(p, g_box.pl[p].x);
+                gpopup_open_pinned(p, g_box.pl[p].x, -1);
             }
         }
         return;
@@ -21648,7 +21673,7 @@ dnd_activate_target(void)
             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
                 gpopup_close();
             } else {
-                gpopup_open(gidx, g->x);
+                gpopup_open(gidx, g->x, -1);
             }
         }
         return;
@@ -21699,18 +21724,17 @@ bar_app_tip_fire(int target)
                                    MAX_WINDOWS_PER_GROUP);
         /* Not running: the app-name tooltip is still the useful hint. */
         if (count < 1) return 0;
-        gpopup_open_pinned(p, g_box.pl[p].x);
+        gpopup_open_pinned(p, g_box.pl[p].x, target);
     } else {
         int gi = target - 10000;
         if (gi < 0 || gi >= g_box.n_taskbar_groups) return 0;
         struct taskbar_group *g = &g_box.taskbar_groups[gi];
         if (g->n_windows < 1) return 0;
-        gpopup_open(gi, g->x);
+        gpopup_open(gi, g->x, target);
     }
-    if (!g_gpopup.open) return 0;
-    g_gpopup.hover_opened = 1;
-    g_gpopup.hover_src = target;
-    return 1;
+    /* gpopup_open*() claimed hover ownership before creating the surface, so
+     * the strip skipped the xdg_popup grab (keyboard stays with the app). */
+    return g_gpopup.open ? 1 : 0;
 }
 
 static gboolean
