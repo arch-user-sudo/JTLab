@@ -20686,7 +20686,9 @@ bar_hover_refresh(int on_bar, int on_fly)
         if (g_gpopup.open && g_gpopup.hover_opened) {
             if (on_bar || on_fly) {
                 gpopup_hover_close_cancel();
-                if (on_bar && hover_target != g_gpopup.hover_src)
+                if (on_bar && hover_target >= 0 &&
+                    hover_target != g_gpopup.hover_src &&
+                    (hover_target >= 10000 || pinned_running(hover_target)))
                     gpopup_close();
             } else {
                 gpopup_hover_close_schedule();
