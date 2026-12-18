@@ -9611,6 +9611,10 @@ struct wall_entry {
     long long mtime_nsec;
     long long size;
     cairo_surface_t *thumb;
+    /* Shaped filename label, rebuilt only when the font generation
+     * changes (the draw used to re-shape it every frame and every entry). */
+    PangoLayout *name_layout;
+    unsigned layout_gen;
 };
 
 struct wall_entry_staging {
@@ -10539,6 +10543,99 @@ notif_font(void)
     return g_notif_fd;
 }
 
+/* Icons and wallpaper thumbnails are stored once at source resolution and
+ * drawn at the same few target sizes on every frame, so cairo would run a
+ * bilinear resample per draw, per image. Keep one pre-scaled copy per
+ * (image, target size) hanging off the source surface through cairo user
+ * data: the destroy callback frees the copies with the image, so there is
+ * nothing to invalidate. The key separates independent users of the same
+ * surface (icons fit a square, thumbnails cover a box). */
+#define SCALED_CACHE_SLOTS 8
+struct scaled_cache {
+    int n;
+    int w[SCALED_CACHE_SLOTS], h[SCALED_CACHE_SLOTS];
+    cairo_surface_t *sf[SCALED_CACHE_SLOTS];
+};
+
+static void
+scaled_cache_destroy(void *p)
+{
+    struct scaled_cache *set = p;
+    for (int i = 0; i < set->n; i++)
+        cairo_surface_destroy(set->sf[i]);
+    g_free(set);
+}
+
+static cairo_surface_t *
+surface_scaled_to(cairo_surface_t *sf, const cairo_user_data_key_t *key,
+                  int nw, int nh)
+{
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    int iw = cairo_image_surface_get_width(sf);
+    int ih = cairo_image_surface_get_height(sf);
+    if (iw <= 0 || ih <= 0) return sf;
+    struct scaled_cache *set = cairo_surface_get_user_data(sf, key);
+    if (!set) {
+        set = g_malloc0(sizeof *set);
+        if (cairo_surface_set_user_data(sf, key, set,
+                                       scaled_cache_destroy) !=
+            CAIRO_STATUS_SUCCESS) {
+            g_free(set);
+            return sf;
+        }
+    }
+    for (int i = 0; i < set->n; i++)
+        if (set->w[i] == nw && set->h[i] == nh) return set->sf[i];
+    if (set->n >= SCALED_CACHE_SLOTS) return sf;
+    cairo_surface_t *out =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
+    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(out);
+        return sf;
+    }
+    cairo_t *cr = cairo_create(out);
+    cairo_scale(cr, (double)nw / iw, (double)nh / ih);
+    cairo_set_source_surface(cr, sf, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    set->w[set->n] = nw;
+    set->h[set->n] = nh;
+    set->sf[set->n++] = out;
+    return out;
+}
+
+static const cairo_user_data_key_t icon_scale_key;
+static const cairo_user_data_key_t thumb_scale_key;
+
+static cairo_surface_t *
+icon_scaled(cairo_surface_t *sf, int dev_size)
+{
+    if (dev_size <= 0) return sf;
+    int iw = cairo_image_surface_get_width(sf);
+    int ih = cairo_image_surface_get_height(sf);
+    int imax = iw > ih ? iw : ih;
+    if (imax <= 0) return sf;
+    int nw = (int)((double)iw * dev_size / imax + 0.5);
+    int nh = (int)((double)ih * dev_size / imax + 0.5);
+    return surface_scaled_to(sf, &icon_scale_key, nw, nh);
+}
+
+/* Cover-fit a wallpaper thumbnail into tw x th, the same fmax() scale the
+ * draw used to apply per frame. */
+static cairo_surface_t *
+thumb_scaled(cairo_surface_t *sf, int tw, int th)
+{
+    int iw = cairo_image_surface_get_width(sf);
+    int ih = cairo_image_surface_get_height(sf);
+    if (iw <= 0 || ih <= 0) return sf;
+    double sc = fmax((double)tw / iw, (double)th / ih);
+    return surface_scaled_to(sf, &thumb_scale_key,
+                             (int)((double)iw * sc + 0.5),
+                             (int)((double)ih * sc + 0.5));
+}
+
 /* --- Wallpaper browser popup --------------------------------------------- */
 
 /* Release one entry's thumbnail surface and any loader-staged pixbuf
@@ -10551,6 +10648,8 @@ wlp_free_entry(int i)
         cairo_surface_destroy(g_wlp.entries[i].thumb);
         g_wlp.entries[i].thumb = NULL;
     }
+    g_clear_object(&g_wlp.entries[i].name_layout);
+    g_wlp.entries[i].layout_gen = 0;
     GdkPixbuf *pb = atomic_exchange(&g_wlp.staging[i].pb, NULL);
     if (pb)
         g_object_unref(pb);
@@ -12555,6 +12654,34 @@ wlp_draw_power_toggle(cairo_t *cr)
     draw_toggle(cr, rx, ry, WLP_TOGGLE_W, WLP_TOGGLE_H, on, g_theme.accent, hover);
 }
 
+/* One shaped filename label per entry, in the shared Pango context like the
+ * menu row labels: rebuilt only when the font generation changes. The draw
+ * loop used to set text, width and ellipsize on the scratch layout for every
+ * visible thumbnail on every frame. */
+static void
+wlp_name_layout_ensure(struct wall_entry *e, cairo_t *cr)
+{
+    if (e->name_layout && e->layout_gen == g_font_gen) {
+        pango_cairo_update_layout(cr, e->name_layout);
+        return;
+    }
+    if (!g_pango_ctx) {
+        g_pango_ctx = pango_cairo_create_context(cr);
+        if (g_pango_ctx)
+            pango_context_no_antialias(g_pango_ctx);
+    }
+    if (!g_pango_ctx) return;
+    g_clear_object(&e->name_layout);
+    e->name_layout = pango_layout_new(g_pango_ctx);
+    if (!e->name_layout) return;
+    pango_cairo_update_layout(cr, e->name_layout);
+    layout_set_font_size(e->name_layout, 11.0);
+    pango_layout_set_text(e->name_layout, e->name, -1);
+    pango_layout_set_ellipsize(e->name_layout, PANGO_ELLIPSIZE_END);
+    pango_layout_set_width(e->name_layout, WALL_THUMB_W * PANGO_SCALE);
+    e->layout_gen = g_font_gen;
+}
+
 static void
 wlp_draw(cairo_t *cr, PangoLayout *pl)
 {
@@ -12621,19 +12748,17 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
 
         /* Thumbnail image */
         if (g_wlp.entries[i].thumb) {
-            int iw = cairo_image_surface_get_width(g_wlp.entries[i].thumb);
-            int ih = cairo_image_surface_get_height(g_wlp.entries[i].thumb);
-            double sc = fmax((double)WALL_THUMB_W / iw, (double)WALL_THUMB_H / ih);
-            double dw = iw * sc, dh = ih * sc;
-            double dx = cx + (WALL_THUMB_W - dw) / 2.0;
-            double dy = cy + (WALL_THUMB_H - dh) / 2.0;
+            cairo_surface_t *ts = thumb_scaled(g_wlp.entries[i].thumb,
+                                              WALL_THUMB_W, WALL_THUMB_H);
+            int tw = cairo_image_surface_get_width(ts);
+            int th = cairo_image_surface_get_height(ts);
+            double dx = cx + (WALL_THUMB_W - tw) / 2.0;
+            double dy = cy + (WALL_THUMB_H - th) / 2.0;
             cairo_save(cr);
             cairo_new_path(cr);
             rounded_rect(cr, cx, cy, WALL_THUMB_W, WALL_THUMB_H, 4);
             cairo_clip(cr);
-            cairo_translate(cr, dx, dy);
-            cairo_scale(cr, sc, sc);
-            cairo_set_source_surface(cr, g_wlp.entries[i].thumb, 0, 0);
+            cairo_set_source_surface(cr, ts, dx, dy);
             cairo_paint_with_alpha(cr, hover ? 1.0 : 0.9);
             cairo_restore(cr);
         } else {
@@ -12659,15 +12784,12 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
 
         /* Filename label */
         {
-            layout_set_font_size(pl, 11.0);
-            pango_layout_set_text(pl, g_wlp.entries[i].name, -1);
-            pango_layout_set_ellipsize(pl, PANGO_ELLIPSIZE_END);
-            pango_layout_set_width(pl, WALL_THUMB_W * PANGO_SCALE);
-            int tw, th;
-            pango_layout_get_pixel_size(pl, &tw, &th);
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), hover ? 1.0 : 0.7);
-            cairo_move_to(cr, cx, cy + WALL_THUMB_H + 2);
-            pango_cairo_show_layout(cr, pl);
+            wlp_name_layout_ensure(&g_wlp.entries[i], cr);
+            if (g_wlp.entries[i].name_layout) {
+                cairo_set_source_rgba(cr, COLOR(FG_HEX), hover ? 1.0 : 0.7);
+                cairo_move_to(cr, cx, cy + WALL_THUMB_H + 2);
+                pango_cairo_show_layout(cr, g_wlp.entries[i].name_layout);
+            }
         }
     }
 
@@ -13133,71 +13255,6 @@ panel_begin(cairo_t *cr, double x, double y, double w, double h, double r,
     cairo_new_path(cr);
     rounded_rect(cr, x, y, w, h, r);
     cairo_clip(cr);
-}
-
-/* Icons are stored once (at most 64px) and drawn at a handful of target
- * sizes on every frame, so cairo runs a bilinear resample per draw, per icon.
- * Keep one pre-scaled copy per (icon, device size) hanging off the source
- * surface through cairo user data: the destroy callback frees the copies with
- * the icon, so there is nothing to invalidate. */
-#define ICON_SCALE_SLOTS 8
-struct icon_scale_set {
-    int n;
-    int size[ICON_SCALE_SLOTS];
-    cairo_surface_t *scaled[ICON_SCALE_SLOTS];
-};
-static const cairo_user_data_key_t icon_scale_key;
-
-static void
-icon_scale_set_destroy(void *p)
-{
-    struct icon_scale_set *set = p;
-    for (int i = 0; i < set->n; i++)
-        cairo_surface_destroy(set->scaled[i]);
-    g_free(set);
-}
-
-static cairo_surface_t *
-icon_scaled(cairo_surface_t *sf, int dev_size)
-{
-    if (dev_size <= 0) return sf;
-    int iw = cairo_image_surface_get_width(sf);
-    int ih = cairo_image_surface_get_height(sf);
-    int imax = iw > ih ? iw : ih;
-    if (imax <= 0) return sf;
-    struct icon_scale_set *set =
-        cairo_surface_get_user_data(sf, &icon_scale_key);
-    if (!set) {
-        set = g_malloc0(sizeof *set);
-        if (cairo_surface_set_user_data(sf, &icon_scale_key, set,
-                                       icon_scale_set_destroy) !=
-            CAIRO_STATUS_SUCCESS) {
-            g_free(set);
-            return sf;
-        }
-    }
-    for (int i = 0; i < set->n; i++)
-        if (set->size[i] == dev_size) return set->scaled[i];
-    if (set->n >= ICON_SCALE_SLOTS) return sf;
-    int nw = (int)((double)iw * dev_size / imax + 0.5);
-    int nh = (int)((double)ih * dev_size / imax + 0.5);
-    if (nw < 1) nw = 1;
-    if (nh < 1) nh = 1;
-    cairo_surface_t *out =
-        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
-    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
-        cairo_surface_destroy(out);
-        return sf;
-    }
-    cairo_t *cr = cairo_create(out);
-    cairo_scale(cr, (double)nw / iw, (double)nh / ih);
-    cairo_set_source_surface(cr, sf, 0, 0);
-    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
-    cairo_paint(cr);
-    cairo_destroy(cr);
-    set->size[set->n] = dev_size;
-    set->scaled[set->n++] = out;
-    return out;
 }
 
 static double
