@@ -9647,6 +9647,7 @@ struct wall_popup {
     int n_entries;
     _Atomic int loaded_count;
     GThread *loader;
+    _Atomic int loader_done;
 };
 
 static struct wall_popup g_wlp = { 0 };
@@ -10608,18 +10609,34 @@ surface_scaled_to(cairo_surface_t *sf, const cairo_user_data_key_t *key,
 
 static const cairo_user_data_key_t icon_scale_key;
 static const cairo_user_data_key_t thumb_scale_key;
+static const cairo_user_data_key_t art_scale_key;
 
+/* Fit an image inside a square box, keeping its aspect ratio. */
 static cairo_surface_t *
-icon_scaled(cairo_surface_t *sf, int dev_size)
+fit_scaled(cairo_surface_t *sf, const cairo_user_data_key_t *key, int box)
 {
-    if (dev_size <= 0) return sf;
+    if (box <= 0) return sf;
     int iw = cairo_image_surface_get_width(sf);
     int ih = cairo_image_surface_get_height(sf);
     int imax = iw > ih ? iw : ih;
     if (imax <= 0) return sf;
-    int nw = (int)((double)iw * dev_size / imax + 0.5);
-    int nh = (int)((double)ih * dev_size / imax + 0.5);
-    return surface_scaled_to(sf, &icon_scale_key, nw, nh);
+    int nw = (int)((double)iw * box / imax + 0.5);
+    int nh = (int)((double)ih * box / imax + 0.5);
+    return surface_scaled_to(sf, key, nw, nh);
+}
+
+static cairo_surface_t *
+icon_scaled(cairo_surface_t *sf, int dev_size)
+{
+    return fit_scaled(sf, &icon_scale_key, dev_size);
+}
+
+/* Album art is decoded at full resolution and drawn into a small card on
+ * every frame; keep the fitted copy like icons and wallpaper thumbnails. */
+static cairo_surface_t *
+art_scaled(cairo_surface_t *sf, int box)
+{
+    return fit_scaled(sf, &art_scale_key, box);
 }
 
 /* Cover-fit a wallpaper thumbnail into tw x th, the same fmax() scale the
@@ -11010,6 +11027,7 @@ wlp_loader_thread(gpointer data)
     /* The loaders scale during decode, but the full-size source pixbufs they
      * release on the way are exactly the kind of pages worth returning now. */
     heap_return_pages();
+    atomic_store(&g_wlp.loader_done, 1);
     g_free(job);
     return NULL;
 }
@@ -11034,6 +11052,7 @@ wlp_start_loader(void)
         g_free(job);
         return;
     }
+    atomic_store(&g_wlp.loader_done, 0);
     g_wlp.loader = g_thread_new("wlp-load", wlp_loader_thread, job);
 }
 
@@ -11110,7 +11129,7 @@ wlp_open(void)
         g_bar.fly_ps.needs_render = 1;
         return;
     }
-    if (g_wlp.loader) {
+    if (g_wlp.loader && atomic_load(&g_wlp.loader_done)) {
         g_thread_join(g_wlp.loader);
         g_wlp.loader = NULL;
     }
@@ -11120,10 +11139,13 @@ wlp_open(void)
     g_wlp.scroll = 0;
     g_wlp.anim_px = 0;
     g_wlp.target_px = 0;
-    /* Rebuilds the list (picking up added/removed/changed files) and
-     * sets loaded_count to however many thumbnails are already
-     * resident or staged; only the missing ones decode below. */
-    wlp_scan();
+    /* A running thumbnail loader holds indices into the entry list, so the
+     * list cannot be rescanned underneath it. Rather than block the UI until
+     * it finishes (it decodes every new wallpaper), open with the current
+     * list; the next open picks up directory changes. Loader progress still
+     * reaches the panel via sys_tick's poll. */
+    if (!g_wlp.loader)
+        wlp_scan();
 
     double pw = wlp_width();
     double ph = wlp_height();
@@ -12687,12 +12709,11 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
 {
     if (!g_wlp.open) return;
 
-    int loaded = atomic_load(&g_wlp.loaded_count);
-    int need_render = wlp_consume_staging() > 0;
-    /* More thumbnails may still be arriving; ask for another flyout frame
-     * (paced by fly_frame_pending in main_loop) instead of dirtying the
-     * bar surface too -- the bar does not change while thumbnails load. */
-    if (need_render || loaded < g_wlp.n_entries)
+    /* Convert any staged pixbufs and repaint once for them. New thumbnails
+     * are picked up by sys_tick's poll (which converts and requests one
+     * render per batch) instead of forcing a full-panel redraw every vsync
+     * while the loader runs -- that spin was the picker's dominant cost. */
+    if (wlp_consume_staging() > 0)
         g_bar.fly_ps.needs_render = 1;
 
     double px = g_wlp.x;
@@ -12759,7 +12780,7 @@ wlp_draw(cairo_t *cr, PangoLayout *pl)
             rounded_rect(cr, cx, cy, WALL_THUMB_W, WALL_THUMB_H, 4);
             cairo_clip(cr);
             cairo_set_source_surface(cr, ts, dx, dy);
-            cairo_paint_with_alpha(cr, hover ? 1.0 : 0.9);
+            cairo_paint(cr);
             cairo_restore(cr);
         } else {
             /* Placeholder */
@@ -14903,8 +14924,11 @@ sys_tick(void)
     /* Convert loader-staged wallpaper pixbufs to resident thumbnails
      * on the main thread even while the picker is closed (startup
      * preload, and any loader still finishing after a quick close).
-     * A no-op once everything is converted. */
-    wlp_consume_staging();
+     * A no-op once everything is converted. While the picker is open,
+     * ask for one repaint per batch -- that poll replaces the old
+     * per-vsync redraw spin the draw loop ran while loading. */
+    if (wlp_consume_staging() > 0 && g_wlp.open)
+        g_bar.fly_ps.needs_render = 1;
     if (!g_sni.dbus_conn) {
         tray_init();
         if (g_sni.dbus_conn)
@@ -17278,17 +17302,21 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             cairo_set_source_rgba(cr, 0.13, 0.13, 0.13, 1.0);
             cairo_fill(cr);
             if (g_sys.art) {
+                cairo_matrix_t m;
+                cairo_get_matrix(cr, &m);
+                double dev = fabs(m.xx) > 1e-6 ? fabs(m.xx) : 1.0;
+                cairo_surface_t *as =
+                    art_scaled(g_sys.art, (int)(thumb * dev + 0.5));
+                int aw = cairo_image_surface_get_width(as);
+                int ah = cairo_image_surface_get_height(as);
                 cairo_save(cr);
                 cairo_new_path(cr);
                 rounded_rect(cr, npx, npy, thumb, thumb, 4);
                 cairo_clip(cr);
-                int iw = cairo_image_surface_get_width(g_sys.art);
-                int ih = cairo_image_surface_get_height(g_sys.art);
-                double sc = (iw > ih ? thumb / iw : thumb / ih);
-                double dw = iw * sc, dh = ih * sc;
-                cairo_translate(cr, npx + (thumb - dw) / 2.0, npy + (thumb - dh) / 2.0);
-                cairo_scale(cr, sc, sc);
-                cairo_set_source_surface(cr, g_sys.art, 0, 0);
+                cairo_translate(cr, npx + (thumb - aw / dev) / 2.0,
+                                npy + (thumb - ah / dev) / 2.0);
+                cairo_scale(cr, 1.0 / dev, 1.0 / dev);
+                cairo_set_source_surface(cr, as, 0, 0);
                 cairo_paint(cr);
                 cairo_restore(cr);
             }
