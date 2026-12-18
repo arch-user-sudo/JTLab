@@ -4046,7 +4046,12 @@ transition_end_frame(cairo_t *cr, struct transition *t, int translated)
     cairo_restore(cr);
 }
 
-/* Draw the captured frame for a closing transition (in device pixels). */
+/* Draw the captured frame for a closing transition (in device pixels).
+ * SOURCE, not OVER: the snapshot is a full-surface capture and cairo's
+ * default EXTEND_NONE gives transparent samples outside it, so one SOURCE
+ * paint replaces the previous "clear the whole buffer, then blend the
+ * snapshot" with a single write pass that never reads the destination.
+ * Pixel-identical, but the ease frame no longer pays a full-buffer read. */
 static int
 transition_draw_snapshot(cairo_t *cr, struct transition *t)
 {
@@ -4058,6 +4063,7 @@ transition_draw_snapshot(cairo_t *cr, struct transition *t)
     cairo_set_source_surface(cr, t->snapshot,
                              t->horizontal ? t->y * scale : 0,
                              t->horizontal ? 0 : t->y * scale);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_paint(cr);
     cairo_restore(cr);
     return 1;
@@ -5901,6 +5907,15 @@ menu_list_area(double mh_body, double *top, double *bottom)
     *bottom = mh_body - 2 * pad - MENU_SEARCH_H - 2 * pad;
 }
 
+/* Every pixel the launcher menu can touch: power column, app list and the
+ * middle pinned column. The popup surface is exactly this wide (not the whole
+ * output), so clearing and easing blit only the area that can change. */
+static int
+menu_surface_width(void)
+{
+    return MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+}
+
 /* Number of full app rows that fit in the visible list region, derived from
  * the actual geometry so the list shows as many entries as fit without a
  * hand-tuned row count. */
@@ -6233,7 +6248,7 @@ ctx_open(int app_idx, double x, double y)
     double cw = CTX_WIDTH;
     double ch = g_ctx.n_items * CTX_ROW_HEIGHT;
     double mx = 0;
-    double mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+    double mw = menu_surface_width();
     double mh_body = g_bar.menu_height;
 
     double cx = x + 4;
@@ -13120,22 +13135,93 @@ panel_begin(cairo_t *cr, double x, double y, double w, double h, double r,
     cairo_clip(cr);
 }
 
+/* Icons are stored once (at most 64px) and drawn at a handful of target
+ * sizes on every frame, so cairo runs a bilinear resample per draw, per icon.
+ * Keep one pre-scaled copy per (icon, device size) hanging off the source
+ * surface through cairo user data: the destroy callback frees the copies with
+ * the icon, so there is nothing to invalidate. */
+#define ICON_SCALE_SLOTS 8
+struct icon_scale_set {
+    int n;
+    int size[ICON_SCALE_SLOTS];
+    cairo_surface_t *scaled[ICON_SCALE_SLOTS];
+};
+static const cairo_user_data_key_t icon_scale_key;
+
+static void
+icon_scale_set_destroy(void *p)
+{
+    struct icon_scale_set *set = p;
+    for (int i = 0; i < set->n; i++)
+        cairo_surface_destroy(set->scaled[i]);
+    g_free(set);
+}
+
+static cairo_surface_t *
+icon_scaled(cairo_surface_t *sf, int dev_size)
+{
+    if (dev_size <= 0) return sf;
+    int iw = cairo_image_surface_get_width(sf);
+    int ih = cairo_image_surface_get_height(sf);
+    int imax = iw > ih ? iw : ih;
+    if (imax <= 0) return sf;
+    struct icon_scale_set *set =
+        cairo_surface_get_user_data(sf, &icon_scale_key);
+    if (!set) {
+        set = g_malloc0(sizeof *set);
+        if (cairo_surface_set_user_data(sf, &icon_scale_key, set,
+                                       icon_scale_set_destroy) !=
+            CAIRO_STATUS_SUCCESS) {
+            g_free(set);
+            return sf;
+        }
+    }
+    for (int i = 0; i < set->n; i++)
+        if (set->size[i] == dev_size) return set->scaled[i];
+    if (set->n >= ICON_SCALE_SLOTS) return sf;
+    int nw = (int)((double)iw * dev_size / imax + 0.5);
+    int nh = (int)((double)ih * dev_size / imax + 0.5);
+    if (nw < 1) nw = 1;
+    if (nh < 1) nh = 1;
+    cairo_surface_t *out =
+        cairo_image_surface_create(CAIRO_FORMAT_ARGB32, nw, nh);
+    if (cairo_surface_status(out) != CAIRO_STATUS_SUCCESS) {
+        cairo_surface_destroy(out);
+        return sf;
+    }
+    cairo_t *cr = cairo_create(out);
+    cairo_scale(cr, (double)nw / iw, (double)nh / ih);
+    cairo_set_source_surface(cr, sf, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    set->size[set->n] = dev_size;
+    set->scaled[set->n++] = out;
+    return out;
+}
+
 static double
 draw_icon_fit(cairo_t *cr, cairo_surface_t *sf, double x, double y,
               double box_w, double box_h, double size, int center_h)
 {
-    if (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS) {
-        int iw = cairo_image_surface_get_width(sf);
-        int ih = cairo_image_surface_get_height(sf);
+    if (sf && cairo_surface_status(sf) == CAIRO_STATUS_SUCCESS && size > 0) {
+        /* The icon surface is in device pixels; ask for the size it will
+         * actually occupy on screen so HiDPI outputs get a matching copy
+         * instead of a blurry upscale of a small one. */
+        cairo_matrix_t m;
+        cairo_get_matrix(cr, &m);
+        double dev = fabs(m.xx) > 1e-6 ? fabs(m.xx) : 1.0;
+        cairo_surface_t *img = icon_scaled(sf, (int)(size * dev + 0.5));
+        int iw = cairo_image_surface_get_width(img);
+        int ih = cairo_image_surface_get_height(img);
         if (iw > 0 && ih > 0) {
-            double scale_i = size / (iw > ih ? iw : ih);
-            double dw = iw * scale_i;
-            double dh = ih * scale_i;
+            double dw = iw / dev;
+            double dh = ih / dev;
             double ho = center_h ? (box_w - dw) / 2.0 : 0.0;
             cairo_save(cr);
             cairo_translate(cr, x + ho, y + (box_h - dh) / 2.0);
-            cairo_scale(cr, scale_i, scale_i);
-            cairo_set_source_surface(cr, sf, 0, 0);
+            cairo_scale(cr, 1.0 / dev, 1.0 / dev);
+            cairo_set_source_surface(cr, img, 0, 0);
             cairo_paint(cr);
             cairo_restore(cr);
         }
@@ -14848,7 +14934,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 {
     if (!g_bar.menu_open || mh <= 0) return;
 
-    int mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+    int mw = menu_surface_width();
     double r = 0;
     double mx = 0;
     double my = 0;
@@ -18033,7 +18119,7 @@ menu_commit(struct bar *b)
      * height, so y stays fully damaged. */
     if (!g_menu_full_damage && b->menu_ps.surf_width > 0 &&
         b->menu_ps.surf_height > 0) {
-        int mw = MENU_WIDTH + POWER_COL_W + MENU_MID_GAP;
+        int mw = menu_surface_width();
         int x0 = -2;        /* panel starts at the left edge, no shadow */
         int x1 = mw + 2;
         if (x0 < 0) x0 = 0;
@@ -18132,11 +18218,6 @@ menu_surface_render(struct bar *b)
                                   b->menu_ps.surf_width,
                                   b->menu_ps.surf_height);
     transition_capture_pending(&g_menu_trans);
-    cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_restore(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     transition_open_stale(&g_menu_trans);
     if (transition_draw_snapshot(cr, &g_menu_trans)) {
@@ -18144,6 +18225,15 @@ menu_surface_render(struct bar *b)
         menu_commit(b);
         goto out;
     }
+
+    /* Live content from here on: start from a clean canvas. Snapshot
+     * frames above don't need it -- their SOURCE blit covers the whole
+     * clip and replaces the destination instead of blending over it. */
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
@@ -18165,13 +18255,6 @@ menu_surface_render(struct bar *b)
                                 shm_pool_draw_y(&b->menu_ps.pool,
                                                 b->menu_ps.surf_height) * scale,
                                 b->menu_ps.surf_height * scale);
-        /* Re-clear: the blit must not composite over the resting frame
-         * that was just drawn to capture it. */
-        cairo_save(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(cr);
-        cairo_restore(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         if (transition_draw_snapshot(cr, &g_menu_trans)) {
             g_object_unref(pl);
             cairo_surface_flush(b->menu_ps.cairo);
@@ -18214,7 +18297,7 @@ menu_surface_create(struct bar *b)
                              &popup_xdg_surface_listener, &b->menu_ps);
 
     struct xdg_positioner *pos =
-        bar_popup_positioner(b, b->width, b->menu_height);
+        bar_popup_positioner(b, menu_surface_width(), b->menu_height);
     if (!pos) { menu_surface_destroy(b); return; }
     b->menu_ps.popup = xdg_surface_get_popup(b->menu_ps.xdg_surface, NULL, pos);
     xdg_positioner_destroy(pos);
@@ -18236,15 +18319,15 @@ menu_surface_create(struct bar *b)
     struct wl_region *region = wl_compositor_create_region(g_wl.compositor);
     if (region) {
         wl_region_add(region, 0, 0,
-                      MENU_WIDTH + POWER_COL_W + MENU_MID_GAP,
+                      menu_surface_width(),
                       b->menu_height);
         wl_surface_set_input_region(surf, region);
         wl_region_destroy(region);
     }
 
-    b->menu_ps.req_width = b->width;
+    b->menu_ps.req_width = menu_surface_width();
     b->menu_ps.req_height = b->menu_height;
-    b->menu_ps.cfg_width = b->width;
+    b->menu_ps.cfg_width = menu_surface_width();
     b->menu_ps.cfg_height = b->menu_height;
     b->menu_ps.surf_configured = 0;
     b->menu_ps.reposition_token = 0;
@@ -18279,7 +18362,7 @@ static void
 menu_update_size(struct bar *b)
 {
     if (!b->configured || !b->menu_ps.popup) return;
-    int w = b->width;
+    int w = menu_surface_width();
     int h = b->menu_height;
     if (w <= 0 || h <= 0) return;
 
@@ -18584,12 +18667,6 @@ flyout_surface_render(struct bar *b)
     int wrapped = surf_half_begin(&b->fly_ps.pool, cr,
                                   b->fly_ps.surf_width, b->fly_ps.surf_height);
     transition_capture_pending(&g_fly_trans);
-    cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_restore(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
-
     transition_open_stale(&g_fly_trans);
     struct transition *st = flyout_snap_transition();
     if (st && st != &g_fly_trans) transition_open_stale(st);
@@ -18603,6 +18680,15 @@ flyout_surface_render(struct bar *b)
         fly_commit(b);
         goto out;
     }
+
+    /* Live content from here on: start from a clean canvas. Snapshot
+     * frames above don't need it -- their SOURCE blit covers the whole
+     * clip and replaces the destination instead of blending over it. */
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
@@ -18622,11 +18708,6 @@ flyout_surface_render(struct bar *b)
                                 shm_pool_draw_y(&b->fly_ps.pool,
                                                 b->fly_ps.surf_height) * scale,
                                 b->fly_ps.surf_height * scale);
-        cairo_save(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(cr);
-        cairo_restore(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         if (transition_draw_snapshot(cr, st)) {
             g_object_unref(pl);
             cairo_surface_flush(b->fly_ps.cairo);
@@ -18703,6 +18784,12 @@ flyout_surface_create(struct bar *b, int width, int height)
 static void
 flyout_surface_destroy(struct bar *b)
 {
+    /* Nothing is warm once the strip is gone: keeping the session-max
+     * height would make every later flyout ease capture and blit a buffer
+     * sized by the tallest panel ever opened (the notification sheet is
+     * full-height). A surface merely reused across a panel switch never
+     * comes through here, so the warm-reuse path is unaffected. */
+    g_fly_warm_h = 0;
     if (!b->fly_ps.popup && !b->fly_ps.xdg_surface && !b->fly_ps.surface) return;
     transition_cancel(&g_fly_trans);
     transition_cancel(&g_wlp_trans);
@@ -18829,11 +18916,6 @@ osk_surface_render(struct bar *b)
     int wrapped = surf_half_begin(&b->osk_ps.pool, cr,
                                   b->osk_ps.surf_width, b->osk_ps.surf_height);
     transition_capture_pending(&g_osk_trans);
-    cairo_save(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-    cairo_paint(cr);
-    cairo_restore(cr);
-    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     transition_open_stale(&g_osk_trans);
     if (transition_draw_snapshot(cr, &g_osk_trans)) {
@@ -18841,6 +18923,15 @@ osk_surface_render(struct bar *b)
         osk_commit(b);
         goto out;
     }
+
+    /* Live content from here on: start from a clean canvas. Snapshot
+     * frames above don't need it -- their SOURCE blit covers the whole
+     * clip and replaces the destination instead of blending over it. */
+    cairo_save(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
+    cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
 
     PangoLayout *pl = pango_ctx_layout(cr);
     if (!pl) {
@@ -18863,11 +18954,6 @@ osk_surface_render(struct bar *b)
                                 shm_pool_draw_y(&b->osk_ps.pool,
                                                 b->osk_ps.surf_height) * scale,
                                 b->osk_ps.surf_height * scale);
-        cairo_save(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_CLEAR);
-        cairo_paint(cr);
-        cairo_restore(cr);
-        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
         if (transition_draw_snapshot(cr, &g_osk_trans)) {
             g_object_unref(pl);
             cairo_surface_flush(b->osk_ps.cairo);
@@ -19410,7 +19496,7 @@ bar_render(struct bar *b)
         bar_update_size(b);
         if (b->menu_open) {
             menu_surface_create(b);
-            popup_surface_size_alloc(&b->menu_ps, b->width, b->menu_height);
+            popup_surface_size_alloc(&b->menu_ps, menu_surface_width(), b->menu_height);
             b->menu_ps.surf_configured = 1;
             b->menu_ps.needs_render = 1;
             menu_surface_render(&g_bar);
