@@ -15645,6 +15645,8 @@ bar_app_tip_popup_h(void)
 /* True when the only thing on the flyout strip is the bar-app tooltip:
  * no panel is open, so the popup takes no grab and a compositor dismissal
  * just tears it down. */
+static int dnd_in_progress(void);
+
 static int
 flyout_tip_only(void)
 {
@@ -15661,6 +15663,12 @@ flyout_tip_only(void)
 static int
 flyout_soft_only(void)
 {
+    /* Never grab while a drag-and-drop is in progress. The seat keeps a
+     * single pointer/keyboard grab, so an xdg_popup grab started mid-drag
+     * replaces the drag's grabs and orphans the drag: the source never
+     * receives drop/cancel and its icon sticks to the cursor. */
+    if (dnd_in_progress())
+        return 1;
     if (g_gpopup.open && g_gpopup.hover_opened) {
         return !g_cpop.open && !g_volpop.open && !g_tm.open &&
                !g_wspop.open && !g_npop.open && !g_calpop.open &&
@@ -18395,8 +18403,9 @@ menu_surface_create(struct bar *b)
     zwlr_layer_surface_v1_get_popup(b->layer_surface, b->menu_ps.popup);
     /* A grab with serial 0 (menu opened from the control socket before any
      * pointer event) is rejected by compositors and dismisses the popup
-     * instantly; the flyout path already guards this. */
-    if (g_wl.seat && g_pointer.last_serial)
+     * instantly; the flyout path already guards this. Never grab during a
+     * drag-and-drop either: the grab would replace the drag's. */
+    if (g_wl.seat && g_pointer.last_serial && !dnd_in_progress())
         xdg_popup_grab(b->menu_ps.popup, g_wl.seat, g_pointer.last_serial);
 
     /* Keep the transparent full-width remainder click-through so a press there
@@ -21797,6 +21806,14 @@ static struct dnd_state g_dnd = {
     .target_idx = -1,
 };
 
+/* Whether a drag-and-drop is currently in progress. Used by popup code that
+ * must not start an xdg_popup grab mid-drag (see flyout_soft_only()). */
+static int
+dnd_in_progress(void)
+{
+    return g_dnd.active;
+}
+
 static void
 dnd_timer_cancel(void)
 {
@@ -21825,9 +21842,12 @@ dnd_activate_target(void)
         } else if (count > 1) {
             if (g_bar.menu_open) menu_close(&g_bar);
             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
-                gpopup_close();
+                /* Already previewing: keep it open, as for taskbar groups. */
             } else {
-                gpopup_open_pinned(p, g_box.pl[p].x, -1);
+                /* Open with hover ownership (bar_app_tip encoding: pinned
+                 * index below 10000): the popup stays soft during the drag
+                 * and the hover-close path dismisses it afterwards. */
+                gpopup_open_pinned(p, g_box.pl[p].x, p);
             }
         }
         return;
@@ -21844,9 +21864,15 @@ dnd_activate_target(void)
         } else if (g->n_windows > 1) {
             if (g_bar.menu_open) menu_close(&g_bar);
             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
-                gpopup_close();
+                /* Already previewing: keep it open. Toggling it closed
+                 * here (the old behaviour) just made the hover path
+                 * reopen it half a second later, flickering under the
+                 * drag pointer. */
             } else {
-                gpopup_open(gidx, g->x, -1);
+                /* Hover ownership (10000 + group index, see
+                 * bar_app_tip_fire): soft popup during the drag, dismissed
+                 * by the hover-close path once the pointer leaves. */
+                gpopup_open(gidx, g->x, 10000 + gidx);
             }
         }
         return;
@@ -21854,6 +21880,12 @@ dnd_activate_target(void)
 
     if (g_dnd.target_kind == DND_TARGET_GROUP_WINDOW) {
         int row = g_dnd.target_idx;
+#ifdef JTLAB_DEBUG
+        if (trace_on()) {
+            fprintf(stderr, "[trace] dnd activate row=%d gpopup_open=%d nwin=%d\n",
+                    row, g_gpopup.open, g_gpopup.n_windows);
+        }
+#endif
         if (!g_gpopup.open || row < 0 || row >= g_gpopup.n_windows) return;
         int tl = g_gpopup.windows[row];
         if (tl >= 0 && tl < g_n_toplevels)
@@ -21961,13 +21993,30 @@ dnd_update_target(struct wl_surface *surface, double x, double y)
         }
     }
 
+#ifdef JTLAB_DEBUG
+    if (trace_on()) {
+        fprintf(stderr, "[trace] dnd surface=%s x=%.0f y=%.0f kind=%d idx=%d\n",
+                surface == g_bar.surface ? "bar" :
+                (g_bar.fly_ps.surface && surface == g_bar.fly_ps.surface)
+                    ? "fly" : "other",
+                x, y, kind, idx);
+    }
+#endif
+
     if (kind != g_dnd.target_kind || idx != g_dnd.target_idx) {
         g_dnd.target_kind = kind;
         g_dnd.target_idx = idx;
         g_dnd.target_done = 0;
         dnd_timer_cancel();
-        if (kind != DND_TARGET_NONE)
+        if (kind == DND_TARGET_GROUP_WINDOW) {
+            /* Focus follows the hovered preview card at once: the hold
+             * delay exists for opening the group, not for picking a
+             * window once its cards are on screen. */
+            g_dnd.target_done = 1;
+            dnd_activate_target();
+        } else if (kind != DND_TARGET_NONE) {
             dnd_timer_start();
+        }
     } else if (kind != DND_TARGET_NONE && !g_dnd.target_done &&
                !g_dnd.timer) {
         dnd_timer_start();
