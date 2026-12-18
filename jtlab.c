@@ -944,10 +944,11 @@ text_width_cached(struct text_width_cache *c, const char *text)
 static double
 time_text_width(void)
 {
+    /* Measure the string the clock actually draws (kept current by the
+     * clock tick) instead of formatting the time again on every query:
+     * this runs several times per frame through the x-position helpers. */
     static struct text_width_cache cache;
-    char buf[24];
-    time_now(buf, sizeof(buf));
-    return text_width_cached(&cache, buf);
+    return text_width_cached(&cache, g_box.time_str);
 }
 
 /* ---------------------------------------------------------------------------
@@ -13855,21 +13856,64 @@ surface_from_pixbuf(GdkPixbuf *pb)
         return NULL;
     }
     int drs = cairo_image_surface_get_stride(sf);
+    /* The channel layout is fixed per pixbuf but was tested per pixel before:
+     * splitting the common layouts into their own loops removes the
+     * per-pixel channel math, and opaque pixels skip the premultiply
+     * entirely (it is an identity for a == 255). This conversion is the
+     * single hottest function in steady-state profiles -- every icon,
+     * wallpaper and album-art frame goes through it. */
     for (int y = 0; y < h; y++) {
         const guchar *s = src + (gint64)y * rs;
         unsigned char *d = dst + (gint64)y * drs;
-        for (int x = 0; x < w; x++) {
-            /* Grayscale pixbufs (1-2 channels) have no separate RGB. */
-            guchar r = s[x*nch], g = s[x*nch], b = s[x*nch];
-            if (nch >= 3) {
-                g = s[x*nch+1];
-                b = s[x*nch+2];
+        if (nch == 3) {
+            /* Opaque RGB: reorder to BGRA, nothing to premultiply. */
+            for (int x = 0; x < w; x++, s += 3, d += 4) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
             }
-            guchar a = has_a ? s[x*nch + (nch - 1)] : 255;
-            d[x*4+0] = (unsigned char)(((unsigned)b * a + 127) / 255);
-            d[x*4+1] = (unsigned char)(((unsigned)g * a + 127) / 255);
-            d[x*4+2] = (unsigned char)(((unsigned)r * a + 127) / 255);
-            d[x*4+3] = a;
+        } else if (nch == 4 && has_a) {
+            /* RGBA: premultiply, but the fully opaque interior that
+             * dominates icons and photos is a plain reorder. */
+            for (int x = 0; x < w; x++, s += 4, d += 4) {
+                unsigned a = s[3];
+                if (a == 255) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                } else {
+                    d[0] = (unsigned char)(((unsigned)s[2] * a + 127) / 255);
+                    d[1] = (unsigned char)(((unsigned)s[1] * a + 127) / 255);
+                    d[2] = (unsigned char)(((unsigned)s[0] * a + 127) / 255);
+                    d[3] = (unsigned char)a;
+                }
+            }
+        } else if (nch == 4) {
+            /* RGBX: alpha is always 255, just reorder. */
+            for (int x = 0; x < w; x++, s += 4, d += 4) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = 255;
+            }
+        } else {
+            /* Grayscale (1-2 channels) and anything unusual keeps the
+             * original generic path. */
+            for (int x = 0; x < w; x++) {
+                /* Grayscale pixbufs (1-2 channels) have no separate RGB. */
+                guchar r = s[x*nch], g = s[x*nch], b = s[x*nch];
+                if (nch >= 3) {
+                    g = s[x*nch+1];
+                    b = s[x*nch+2];
+                }
+                guchar a = has_a ? s[x*nch + (nch - 1)] : 255;
+                d[x*4+0] = (unsigned char)(((unsigned)b * a + 127) / 255);
+                d[x*4+1] = (unsigned char)(((unsigned)g * a + 127) / 255);
+                d[x*4+2] = (unsigned char)(((unsigned)r * a + 127) / 255);
+                d[x*4+3] = a;
+            }
         }
     }
     cairo_surface_mark_dirty(sf);
