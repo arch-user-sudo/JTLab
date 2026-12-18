@@ -17645,9 +17645,9 @@ bar_draw(struct bar *b)
 
     cairo_set_line_width(cr, 1.5);
     if (g_pointer.hover_pill) {
-        draw_hover_row(cr, icon_x, icon_y, pill_w, pill_h,
-                       pill_h / 2.0, MENU_HOVER_A);
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), FG_A);
+        /* Hover only lights the pill outline in the accent color -- no
+         * background row behind it. */
+        cairo_set_source_rgba(cr, COLOR(g_theme.accent), 1.0);
         cairo_new_path(cr);
         rounded_rect(cr, icon_x, icon_y, pill_w, pill_h, pill_h / 2.0);
         cairo_stroke(cr);
