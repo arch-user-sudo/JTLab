@@ -40,7 +40,7 @@
 #define ACCENT_HEX      0xE8A03C
 
 /* App menu pill (bar-left launcher button) */
-#define MENU_PILL_W     32
+#define MENU_PILL_W     48
 #define MENU_PILL_H     12
 
 /* Menu popup */
