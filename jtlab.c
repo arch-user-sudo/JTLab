@@ -5754,6 +5754,8 @@ theme_send_wallpaper_accent(int include_settings)
     /* The compositor uses the same line protocol for the SSD close button and
      * the snap overlay, so a missing socket just means jtlabwc is not up yet. */
     theme_send_accent("jtlabwc");
+    /* jtcontrold relays the accent to the JT Control app on the phone. */
+    theme_send_accent("jtcontrold");
 
     /* Persist the accent for jtgreeter/jtgreeter --lock across sessions. */
     char jtgreeterctl[128];
@@ -5785,6 +5787,7 @@ theme_broadcast_rainbow(int on)
     theme_send_line("jterm", msg);
     theme_send_line("jtsettings", msg);
     theme_send_line("jtlabwc", msg);
+    theme_send_line("jtcontrold", msg);
     /* jtgreeter reads /etc/jt/rainbow.conf, which jtsettings owns. */
 }
 
