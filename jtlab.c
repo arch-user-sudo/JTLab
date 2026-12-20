@@ -1113,6 +1113,7 @@ static struct {
     int have;                    /* current conditions are usable */
     int cond;
     double temp;
+    double hum, wind;            /* current humidity / wind, shared with the hub */
     char place[64];
     struct wx_day day[WX_MAX_DAYS];
     int n_days;
@@ -1159,6 +1160,24 @@ wx_cond_label(int cond)
     }
 }
 
+/* Stable machine key for the shared cache read by jthub. */
+static const char *
+wx_cond_key(int cond)
+{
+    switch (cond) {
+    case WX_CLEAR:   return "clear";
+    case WX_PARTLY:  return "partly";
+    case WX_CLOUDY:  return "cloudy";
+    case WX_FOG:     return "fog";
+    case WX_DRIZZLE: return "drizzle";
+    case WX_RAIN:    return "rain";
+    case WX_SHOWERS: return "showers";
+    case WX_SNOW:    return "snow";
+    case WX_STORM:   return "storm";
+    default:         return "unknown";
+    }
+}
+
 /* Open-Meteo always answers in Celsius; the unit choice is applied when we
  * draw so toggling it in jtsettings never needs a new fetch. */
 static double
@@ -1176,18 +1195,8 @@ wx_deg_str(double celsius, char *out, size_t n)
     snprintf(out, n, "%d°", (int)(t < 0 ? t - 0.5 : t + 0.5));
 }
 
-/* Slightly longer form for the forecast header, where there is room to spell
- * out which scale the bare degree signs in the bar refer to. */
-static void
-wx_temp_str(double celsius, char *out, size_t n)
-{
-    double t = wx_display_temp(celsius);
-    snprintf(out, n, "%d°%s", (int)(t < 0 ? t - 0.5 : t + 0.5),
-             g_profile.fahrenheit ? "F" : "C");
-}
-
-/* The bar item reads as a bare temperature; the unit suffix only has room in
- * the popup, so keep the glyph to the degree sign here. */
+/* The bar item reads as a bare temperature; the unit suffix only had room in
+ * the removed popup, so keep the glyph to the degree sign here. */
 static void
 wx_bar_text(char *out, size_t n)
 {
@@ -2442,6 +2451,8 @@ static void menu_toggle_ctl(void);
  * and closing the launcher lets the bar hide again. */
 static void fs_reveal_bar(void);
 static void fs_hide_schedule(void);
+static void fs_set_bar_layer(int overlay);
+static void dismiss_for_app_focus(void);
 static void ctx_close(void);
 static int menu_hit_test(double px, double py);
 static int pinned_running(int pinned_idx);
@@ -5663,6 +5674,74 @@ run_cmd(const char *cmd, int terminal)
     posix_spawnattr_destroy(&attr);
 }
 
+/* jthub is the hub overlay; the weather item toggles it.  Its control socket
+ * doubles as the liveness check: a successful connect means it is running. */
+static int
+jthub_ctl(const char *cmd)
+{
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    char path[256];
+    if (!rt || !rt[0]) rt = "/tmp";
+    int n = snprintf(path, sizeof(path), "%s/jthub-ctl.sock", rt);
+    if (n < 0 || (size_t)n >= sizeof(path)) return 0;
+
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return 0;
+
+    struct sockaddr_un addr = {0};
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(fd);
+        return 0;
+    }
+    if (cmd) {
+        char buf[64];
+        n = snprintf(buf, sizeof(buf), "%s\n", cmd);
+        if (n > 0) {
+            ssize_t wr = write(fd, buf, (size_t)n);
+            (void)wr;
+        }
+    }
+    close(fd);
+    return 1;
+}
+
+/* While the hub overlay runs the bar is kept above it (OVERLAY), so the
+ * hub does not need to know anything about the bar: the bar is simply
+ * composited in front of its dark layer.  The hub is a separate process,
+ * so its control socket doubles as the state probe. */
+static int hub_was_running;
+
+static void
+jthub_toggle(void)
+{
+    if (jthub_ctl("quit")) {
+        /* It exits on its own; drop the promotion right away. */
+        hub_was_running = 0;
+        fs_set_bar_layer(g_bar.fs_revealed);
+        return;
+    }
+    run_cmd("jthub", 0);
+    /* Its socket appears a moment later: promote now so the bar is never
+     * briefly behind the hub. */
+    hub_was_running = 1;
+    fs_set_bar_layer(1);
+}
+
+static gboolean
+hub_layer_tick(gpointer unused)
+{
+    (void)unused;
+    int running = jthub_ctl(NULL) ? 1 : 0;
+
+    if (running != hub_was_running) {
+        hub_was_running = running;
+        fs_set_bar_layer(running || g_bar.fs_revealed);
+    }
+    return G_SOURCE_CONTINUE;
+}
+
 /* Rainbow timer state; declared here so launch helpers can tell whether the
  * apps they start should open in rainbow mode. */
 static guint rainbow_timer_id;
@@ -5743,6 +5822,7 @@ theme_send_wallpaper_accent(int include_settings)
     theme_send_accent("jtpolkit");
     theme_send_accent("jtspeedtest");
     theme_send_accent("jtupdate");
+    theme_send_accent("jarch");
     theme_send_accent("jtwpi");
     theme_send_accent("jtimv");
     /* jtsettings normally triggers the toggle; feeding the accent back to it
@@ -5781,6 +5861,7 @@ theme_broadcast_rainbow(int on)
     theme_send_line("jtpolkit", msg);
     theme_send_line("jtspeedtest", msg);
     theme_send_line("jtupdate", msg);
+    theme_send_line("jarch", msg);
     theme_send_line("jtwpi", msg);
     theme_send_line("jtimv", msg);
     theme_send_line("jtfiles", msg);
@@ -9397,16 +9478,6 @@ calpop_step(int dir)
 }
 
 /* ---------------------------------------------------------------------------
- * Weather forecast popup (weather click)
- * ------------------------------------------------------------------------- */
-
-static struct {
-    int open;
-    double x, y;
-    double w, h;
-} g_wxpop;
-
-/* ---------------------------------------------------------------------------
  * On-screen keyboard
  *
  * The keyboard reuses the flyout strip but deliberately does not take an
@@ -9442,38 +9513,6 @@ struct osk_state {
 static struct osk_state g_osk = { .hover_key = -1, .press_key = -1,
                                   .repeat_key = -1 };
 
-static PangoFontDescription *
-wx_font(void)
-{
-    static PangoFontDescription *fd;
-    static unsigned gen;
-    return cached_font(&fd, &gen, WX_FONT_SIZE);
-}
-
-static PangoFontDescription *
-wx_head_font(void)
-{
-    static PangoFontDescription *fd;
-    static unsigned gen;
-    return cached_font(&fd, &gen, WX_FONT_HEAD);
-}
-
-static PangoFontDescription *
-wx_small_font(void)
-{
-    static PangoFontDescription *fd;
-    static unsigned gen;
-    return cached_font(&fd, &gen, WX_FONT_SMALL);
-}
-
-/* Fixed row count, so the popup does not resize the layer surface as data
- * arrives -- the empty rows just stay blank. */
-static int
-wxpop_height(void)
-{
-    return MENU_PADDING * 2 + WX_HEAD_H + WEATHER_DAYS * WX_ROW_H;
-}
-
 static void
 popup_reposition_bottom_anchored(void)
 {
@@ -9487,34 +9526,9 @@ popup_reposition_bottom_anchored(void)
         g_wspop.y = popup_bottom_y(wspop_height());
     if (g_calpop.open)
         g_calpop.y = popup_bottom_y(calpop_height());
-    if (g_wxpop.open)
-        g_wxpop.y = popup_bottom_y(wxpop_height());
     /* g_gpopup positions itself dynamically (uses bar_y_offset() at draw/hit
      * time) and g_wlp has its own wlp_reposition(). g_npop is intentionally
      * top-anchored (full-height panel). */
-}
-
-static void
-wxpop_open(void)
-{
-    g_wxpop.open = 1;
-
-    double pw = popup_panel_width();
-    double ph = wxpop_height();
-    /* Centred on the weather item, then pulled inside the bar's edges. */
-    g_wxpop.x = popup_place_x(wx_x() + wx_width() / 2.0, pw, 0);
-    g_wxpop.w = pw;
-    g_wxpop.h = ph;
-    g_wxpop.y = popup_bottom_y(g_wxpop.h);
-    popup_size_changed();
-}
-
-static void
-wxpop_close(void)
-{
-    if (!g_wxpop.open) return;
-    g_wxpop.open = 0;
-    popup_size_changed();
 }
 
 static int
@@ -9549,6 +9563,9 @@ struct notif_entry {
     int64_t ts_ms;
     char app_name[64];
     char app_id[128];
+    /* Default action key from the sender's actions list ("" when none).
+     * Delivered back as ActionInvoked when the row is clicked. */
+    char action[64];
     char summary[256];
     char body[512];
     int unread;
@@ -9951,7 +9968,7 @@ static int
 popup_flyout_open(void)
 {
     return g_gpopup.open || g_cpop.open || g_volpop.open || g_tm.open ||
-           g_wspop.open || g_calpop.open || g_wxpop.open;
+           g_wspop.open || g_calpop.open;
 }
 
 /* Release the queued open, if any, once no ease-out is running. Called from
@@ -10238,6 +10255,7 @@ focus_app_window(const char *app_id)
     for (int i = 0; i < g_n_toplevels; i++) {
         const char *id = g_toplevels[i].app_id;
         if (id && strcasecmp(id, app_id) == 0) {
+            dismiss_for_app_focus();
             zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[i].handle,
                                                      g_wl.seat);
             return 1;
@@ -10456,6 +10474,20 @@ notif_add(const char *app_name, const char *app_id, const char *summary,
     return e->id;
 }
 
+/* Record the sender's default action on an entry just added/replaced.
+ * Always writes, so a replacement without actions clears the old key. */
+static void
+notif_set_default_action(uint32_t id, const char *action)
+{
+    for (int i = 0; i < g_n_notifs; i++) {
+        if (g_notifs[i].id == id) {
+            g_strlcpy(g_notifs[i].action, action ? action : "",
+                      sizeof(g_notifs[i].action));
+            return;
+        }
+    }
+}
+
 static int
 notif_activate(int idx)
 {
@@ -10483,6 +10515,24 @@ notif_activate(int idx)
     } else {
         run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
     }
+    return 1;
+}
+
+/* Invoke the sender's default action for a notification row. Returns 1 when
+ * an action was delivered (the entry is gone by then), 0 when the caller
+ * should fall back to notif_activate(). */
+static int
+notif_invoke_default_action(int idx)
+{
+    if (idx < 0 || idx >= g_n_notifs) return 0;
+    struct notif_entry *e = &g_notifs[idx];
+    if (!e->action[0] || !g_sni.dbus_conn) return 0;
+    g_dbus_connection_emit_signal(g_sni.dbus_conn, NULL,
+        "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+        "ActionInvoked", g_variant_new("(us)", e->id, e->action), NULL);
+    /* Closes the notification (emits NotificationClosed and flushes the
+     * queued ActionInvoked signal) and repaints the list. */
+    notif_remove_idx(idx, 2);
     return 1;
 }
 
@@ -13057,6 +13107,18 @@ notif_method_call(GDBusConnection *connection, const char *sender,
             }
             g_variant_unref(hints);
         }
+        char default_action[64] = "";
+        if (actions) {
+            /* actions is a NULL-terminated (key, label) pair array. Keep the
+             * default key: clicking the row replays it via ActionInvoked. */
+            for (int i = 0; actions[i] && actions[i + 1]; i += 2) {
+                if (strcmp(actions[i], "default") == 0) {
+                    g_strlcpy(default_action, actions[i],
+                              sizeof(default_action));
+                    break;
+                }
+            }
+        }
         g_free(actions);
         if (!app_id[0] && app_name[0]) {
             for (int i = 0; i < g_app.n_apps; i++) {
@@ -13070,6 +13132,7 @@ notif_method_call(GDBusConnection *connection, const char *sender,
         }
 
         uint32_t id = notif_add(app_name, app_id, summary, body, replaces_id);
+        notif_set_default_action(id, default_action);
         g_dbus_method_invocation_return_value(invocation,
                                               g_variant_new("(u)", id));
     } else if (strcmp(method_name, "CloseNotification") == 0) {
@@ -13083,6 +13146,7 @@ notif_method_call(GDBusConnection *connection, const char *sender,
         g_variant_builder_open(&rb, G_VARIANT_TYPE("as"));
         g_variant_builder_add(&rb, "s", "body");
         g_variant_builder_add(&rb, "s", "persistence");
+        g_variant_builder_add(&rb, "s", "actions");
         g_variant_builder_close(&rb);
         g_dbus_method_invocation_return_value(invocation,
                                               g_variant_builder_end(&rb));
@@ -13128,6 +13192,10 @@ static const char notif_xml[] =
     "<signal name='NotificationClosed'>"
     "<arg type='u' name='id'/>"
     "<arg type='u' name='reason'/>"
+    "</signal>"
+    "<signal name='ActionInvoked'>"
+    "<arg type='u' name='id'/>"
+    "<arg type='s' name='action_key'/>"
     "</signal>"
     "</interface>"
     "</node>";
@@ -14361,6 +14429,44 @@ wx_day_name(const char *iso, char *out, size_t n)
         snprintf(out, n, "--");
 }
 
+/* The hub renders the same forecast: publish it where jthub can read it on
+ * startup. Weather remains JTLab's job; only the popup UI goes away. */
+static void
+wx_cache_save(void)
+{
+    const char *cache = getenv("XDG_CACHE_HOME");
+    const char *home = getenv("HOME");
+    char dir[480], path[512], tmp[544];
+
+    if (cache && cache[0])
+        snprintf(dir, sizeof(dir), "%s/jtlab", cache);
+    else
+        snprintf(dir, sizeof(dir), "%s/.cache/jtlab", home ? home : "/tmp");
+    mkdir(dir, 0700);
+    snprintf(path, sizeof(path), "%s/weather.json", dir);
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+
+    FILE *f = fopen(tmp, "w");
+    if (!f) return;
+    fprintf(f, "{\"place\":\"%s\",\"temp\":%.1f,\"cond\":\"%s\","
+               "\"humidity\":%d,\"wind\":%d,\"fetched\":%ld,\"days\":[",
+            g_wx.place, g_wx.temp, wx_cond_key(g_wx.cond),
+            (int)(g_wx.hum + 0.5), (int)(g_wx.wind + 0.5), (long)g_wx.fetched);
+    for (int i = 0; i < g_wx.n_days; i++) {
+        const struct wx_day *d = &g_wx.day[i];
+        fprintf(f, "%s{\"name\":\"%s\",\"cond\":\"%s\",\"tmax\":%.1f,"
+                   "\"tmin\":%.1f,\"rain\":%d}",
+                i ? "," : "", d->name, wx_cond_key(d->cond),
+                d->tmax, d->tmin, d->rain);
+    }
+    fprintf(f, "]}\n");
+    if (fclose(f) != 0) {
+        unlink(tmp);
+        return;
+    }
+    rename(tmp, path);
+}
+
 static int
 wx_parse_forecast(const char *js)
 {
@@ -14375,6 +14481,9 @@ wx_parse_forecast(const char *js)
     g_wx.have = 1;
     g_wx.fetched = time(NULL);
     g_wx.retry_at = 0;
+    g_wx.hum = g_wx.wind = 0;
+    json_num(json_key(cur, "relative_humidity_2m"), &g_wx.hum);
+    json_num(json_key(cur, "wind_speed_10m"), &g_wx.wind);
     snprintf(g_wx.place, sizeof(g_wx.place), "%s", g_profile.city);
 
     g_wx.n_days = 0;
@@ -14400,6 +14509,7 @@ wx_parse_forecast(const char *js)
             g_wx.n_days++;
         }
     }
+    wx_cache_save();
     return 1;
 }
 
@@ -14447,7 +14557,8 @@ wx_fetch_forecast(void)
     char url[768];
     snprintf(url, sizeof(url),
              "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
-             "&current=temperature_2m,weather_code"
+             "&current=temperature_2m,weather_code,relative_humidity_2m,"
+             "wind_speed_10m"
              "&daily=weather_code,temperature_2m_max,temperature_2m_min,"
              "precipitation_probability_max"
              "&timezone=auto&forecast_days=%d",
@@ -15700,7 +15811,7 @@ flyout_tip_only(void)
     return bar_app_tip_popup_h() > 0 &&
            !g_gpopup.open && !g_cpop.open && !g_volpop.open &&
            !g_tm.open && !g_wspop.open && !g_npop.open &&
-           !g_calpop.open && !g_wlp.open && !g_wxpop.open;
+           !g_calpop.open && !g_wlp.open;
 }
 
 /* Soft popups: the only thing on the strip is a hint that should not take an
@@ -15719,7 +15830,7 @@ flyout_soft_only(void)
     if (g_gpopup.open && g_gpopup.hover_opened) {
         return !g_cpop.open && !g_volpop.open && !g_tm.open &&
                !g_wspop.open && !g_npop.open && !g_calpop.open &&
-               !g_wlp.open && !g_wxpop.open;
+               !g_wlp.open;
     }
     return flyout_tip_only();
 }
@@ -15748,13 +15859,12 @@ flyout_other_height(void)
     int nh = (g_npop.open && !g_npop.closing) ? notif_height() : 0;
     int ch = g_calpop.open ? calpop_height() : 0;
     int wlh = g_wlp.open ? wlp_height() : 0;
-    int xxh = g_wxpop.open ? wxpop_height() : 0;
     /* Flyouts share one strip and are normally mutually exclusive, so the
      * tallest open panel sets the height. Taking the max (instead of the
      * sum) lets the wallpaper picker overlay the full-height notification
      * panel without pushing the strip off the top of the screen. */
     int base = 0;
-    int hs[] = { ph, cph, vh, th, wh, nh, ch, wlh, xxh };
+    int hs[] = { ph, cph, vh, th, wh, nh, ch, wlh };
     for (size_t i = 0; i < sizeof(hs) / sizeof(hs[0]); i++)
         if (hs[i] > base) base = hs[i];
     if (base == 0 && g_npop.open && g_npop.closing)
@@ -17191,110 +17301,6 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         cairo_restore(cr);
     }
 
-    if (g_wxpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
-        double px = g_wxpop.x;
-        double py = g_wxpop.y;
-        double pw = g_wxpop.w;
-        double body_h = g_wxpop.h;
-        double r = 0;
-
-        panel_begin(cr, px, py, pw, body_h, r, 0, 0.0);
-
-        double inner_x = px + MENU_PADDING;
-        double inner_w = pw - MENU_PADDING * 2;
-        double head_y = py + MENU_PADDING;
-        double rows_y = head_y + WX_HEAD_H;
-        double mid_y = py + (body_h) / 2.0;
-
-        if (!g_wx.have) {
-            pango_layout_set_font_description(pl, wx_font());
-            const char *msg = g_wx.pending ? "Fetching weather..."
-                                           : "No weather data";
-            int tw, th;
-            pango_layout_set_text(pl, msg, -1);
-            pango_layout_get_pixel_size(pl, &tw, &th);
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.5);
-            cairo_move_to(cr, snap_px(px + (pw - tw) / 2.0),
-                          snap_px(mid_y - th / 2.0));
-            pango_cairo_show_layout(cr, pl);
-            cairo_restore(cr);
-        } else {
-            /* Header: place name, then the current reading beside its label. */
-            pango_layout_set_font_description(pl, wx_small_font());
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.5);
-            cairo_move_to(cr, inner_x, snap_px(head_y + 2));
-            pango_layout_set_text(pl, g_wx.place, -1);
-            pango_cairo_show_layout(cr, pl);
-
-            double cur_y = head_y + 14;
-            pango_layout_set_font_description(pl, wx_head_font());
-            char tbuf[16];
-            wx_temp_str(g_wx.temp, tbuf, sizeof(tbuf));
-            int ttw, tth;
-            pango_layout_set_text(pl, tbuf, -1);
-            pango_layout_get_pixel_size(pl, &ttw, &tth);
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), FG_A);
-            double txty = snap_px(cur_y + (WX_HEAD_H - 14 - tth) / 2.0);
-            cairo_move_to(cr, inner_x, txty);
-            pango_cairo_show_layout(cr, pl);
-
-            pango_layout_set_font_description(pl, wx_font());
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.75);
-            cairo_move_to(cr, inner_x + ttw + 8, snap_px(txty + tth * 0.28));
-            pango_layout_set_text(pl, wx_cond_label(g_wx.cond), -1);
-            pango_cairo_show_layout(cr, pl);
-
-            cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.12);
-            cairo_new_path(cr);
-            cairo_move_to(cr, inner_x, rows_y - 5.5);
-            cairo_line_to(cr, inner_x + inner_w, rows_y - 5.5);
-            cairo_set_line_width(cr, 1);
-            cairo_stroke(cr);
-
-            /* Columns, measured back from the right edge so the rain column
-             * and the temperatures stay put whatever the place name says. */
-            double rain_r = px + pw - MENU_PADDING;
-            double temp_r = rain_r - WX_RAIN_W;
-            double icon_x = inner_x + 36;
-
-            for (int i = 0; i < WEATHER_DAYS; i++) {
-                double ry = rows_y + i * WX_ROW_H;
-                double rcy = ry + WX_ROW_H / 2.0;
-                if (i >= g_wx.n_days) break;
-                const struct wx_day *d = &g_wx.day[i];
-
-                pango_layout_set_font_description(pl, wx_font());
-                cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.85);
-                draw_vcenter_text(cr, pl, d->name, inner_x, ry, WX_ROW_H,
-                                  COLOR(FG_HEX), 0.85, 30, 0);
-
-                double isz = WX_COL_ICON;
-                draw_wx_icon(cr, icon_x, rcy - isz / 2.0, isz, d->cond);
-
-                char lo[16], hi[16], span[40];
-                wx_deg_str(d->tmin, lo, sizeof(lo));
-                wx_deg_str(d->tmax, hi, sizeof(hi));
-                snprintf(span, sizeof(span), "%s / %s", lo, hi);
-                draw_vcenter_text(cr, pl, span, icon_x + isz + 8, ry, WX_ROW_H,
-                                  1.0, 1.0, 1.0, 0.75,
-                                  temp_r - (icon_x + isz + 8), 1);
-
-                pango_layout_set_font_description(pl, wx_small_font());
-                if (d->rain >= 0) {
-                    char rp[16];
-                    snprintf(rp, sizeof(rp), "%d%%", d->rain);
-                    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.55);
-                    int rw, rh;
-                    pango_layout_set_text(pl, rp, -1);
-                    pango_layout_get_pixel_size(pl, &rw, &rh);
-                    cairo_move_to(cr, rain_r - rw, snap_px(rcy - rh / 2.0));
-                    pango_cairo_show_layout(cr, pl);
-                }
-            }
-            cairo_restore(cr);
-        }
-    }
-
     if (g_npop.open) {
         /* The notification sheet owns a horizontal transition from the right
          * edge of the output, isolated from the strip's own vertical ease. */
@@ -18676,11 +18682,6 @@ fly_commit(struct bar *b)
             fly_damage_union(&x0, &y0, &x1, &y1, g_wlp.x, g_wlp.y,
                              g_wlp.w, pb);
         }
-        if (g_wxpop.open) {
-            pb = g_fly_trans.active ? surf_b - g_wxpop.y : g_wxpop.h;
-            fly_damage_union(&x0, &y0, &x1, &y1, g_wxpop.x, g_wxpop.y,
-                             g_wxpop.w, pb);
-        }
         if (x1 > x0 && y1 > y0)
             partial = 1;
     }
@@ -19809,7 +19810,6 @@ close_sibling_popups_keep_osk(void)
      * directly, since they must drop the grab first. */
     notifpop_close();
     calpop_close();
-    wxpop_close();
     wlp_close();
     ctx_close();
 }
@@ -19861,6 +19861,15 @@ close_all_and_render(void)
 {
     close_all_popups();
     render_request();
+}
+
+/* Handing focus to an app dismisses the bar's transient surfaces and the
+ * jthub overview popup.  The on-screen keyboard keeps its own toggle. */
+static void
+dismiss_for_app_focus(void)
+{
+    close_all_popups();
+    jthub_ctl("quit");
 }
 
 static void
@@ -20368,6 +20377,9 @@ fs_set_bar_layer(int overlay)
         return;
     if (g_wl.layer_shell_version < 2)
         return;
+    /* The hub overlay always stays behind the bar. */
+    if (hub_was_running)
+        overlay = 1;
     zwlr_layer_surface_v1_set_layer(g_bar.layer_surface,
         overlay ? ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY
                 : ZWLR_LAYER_SHELL_V1_LAYER_TOP);
@@ -21206,21 +21218,16 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                         const struct app_entry *a = &g_app.apps[app_idx];
                         int wins[MAX_WINDOWS_PER_GROUP];
                         int count = windows_of_app(a, wins, MAX_WINDOWS_PER_GROUP);
+                        int preview_was_open =
+                            g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW;
+                        dismiss_for_app_focus();
                         if (count > 1) {
-                            if (g_bar.menu_open) menu_close(&g_bar);
-                            if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
-                                gpopup_close();
-                            } else {
+                            if (!preview_was_open)
                                 gpopup_open_pinned(pidx, g_box.pl[pidx].x, -1);
-                            }
+                        } else if (count == 1) {
+                            zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
                         } else {
-                            if (g_bar.menu_open) menu_close(&g_bar);
-                            if (count == 1) {
-                                if (g_gpopup.open && g_gpopup.hover_opened)
-                                    gpopup_close();
-                                zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
-                            } else
-                                run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                            run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
                         }
                         return;
                     }
@@ -21476,8 +21483,12 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 return;
             }
             if (button == BTN_LEFT) {
-                if (notif_activate(g_n_notifs - 1 - row))
+                int idx = g_n_notifs - 1 - row;
+                if (notif_invoke_default_action(idx)) {
                     notifpop_close();
+                } else if (notif_activate(idx)) {
+                    notifpop_close();
+                }
                 return;
             }
             return;
@@ -21497,8 +21508,8 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 mid_pinned_toggle(g_ctx.target_app);
                 ctx_close();
             } else {
+                dismiss_for_app_focus();
                 run_cmd(g_app.apps[g_ctx.target_app].exec, g_app.apps[g_ctx.target_app].terminal);
-                menu_close(&g_bar);
             }
             return;
         }
@@ -21570,8 +21581,8 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             }
             int idx = menu_hit_test(g_pointer.x, g_pointer.y);
             if (idx >= 0 && idx < g_app.n_apps) {
+                dismiss_for_app_focus();
                 run_cmd(g_app.apps[idx].exec, g_app.apps[idx].terminal);
-                menu_close(&g_bar);
                 return;
             }
             /* Clicked blank/menu background (or non-interactive area): keep menu open. */
@@ -21626,17 +21637,13 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 close_all_popups();
                 cpop_open(app_idx, win, g->x + g->w / 2.0);
             } else if (button == BTN_LEFT) {
+                int preview_was_open =
+                    g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW;
+                dismiss_for_app_focus();
                 if (g->n_windows == 1) {
-                    if (g_bar.menu_open) menu_close(&g_bar);
-                    if (g_gpopup.open && g_gpopup.hover_opened) gpopup_close();
                     zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[g->windows[0]].handle, g_wl.seat);
-                } else {
-                    if (g_bar.menu_open) menu_close(&g_bar);
-                    if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
-                        gpopup_close();
-                    } else {
-                        gpopup_open(gidx, g->x, -1);
-                    }
+                } else if (!preview_was_open) {
+                    gpopup_open(gidx, g->x, -1);
                 }
             }
             return;
@@ -21697,18 +21704,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         return;
     }
 
-    if (button == BTN_LEFT && on_bar_surface() && wx_visible() &&
-        wx_hit_test(g_pointer.x, g_pointer.y)) {
-        if (g_wxpop.open) {
-            wxpop_close();
-        } else {
-            close_all_popups();
-            wxpop_open();
-        }
-        render_request();
-        return;
-    }
-
     if (button == BTN_LEFT && on_bar_surface() &&
         bell_hit_test(g_pointer.x, g_pointer.y)) {
         if (g_npop.open && !g_npop.closing) {
@@ -21729,6 +21724,13 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             close_all_popups();
             calpop_open();
         }
+        render_request();
+        return;
+    }
+
+    if (button == BTN_LEFT && on_bar_surface() && wx_visible() &&
+        wx_hit_test(g_pointer.x, g_pointer.y)) {
+        jthub_toggle();
         render_request();
         return;
     }
@@ -21767,13 +21769,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             render_request();
             return;
         }
-    }
-
-    if (button == BTN_LEFT && popup_coords_safe(time) && g_wxpop.open &&
-        on_flyout_surface()) {
-        if (in_rect(g_pointer.x, g_pointer.y, g_wxpop.x, g_wxpop.y,
-                    g_wxpop.w, g_wxpop.h))
-            return;
     }
 
     if (button == BTN_LEFT && popup_coords_safe(time) && g_calpop.open &&
@@ -21953,7 +21948,7 @@ bar_app_tip_fire(int target)
         g_pointer.bar_drag_idx >= 0 || g_pointer.mid_drag_idx >= 0)
         return 0;
     if (g_cpop.open || g_volpop.open || g_tm.open || g_wspop.open ||
-        g_npop.open || g_calpop.open || g_wlp.open || g_wxpop.open)
+        g_npop.open || g_calpop.open || g_wlp.open)
         return 0;
     if (g_gpopup.open) {
         /* Already previewing this target from hover: keep it, don't refill
@@ -22467,10 +22462,10 @@ keyboard_handle_key(void *data, struct wl_keyboard *kb, uint32_t serial,
     }
     switch (sym) {
     case XKB_KEY_Escape:
-        if (g_bar.menu_open) {
-            menu_close(&g_bar);
-            render_request();
-        }
+        /* Dismiss the popup stack the way a click outside does. The OSK is
+         * an input surface rather than a menu, so it is left up (this is
+         * also what close_all_popups() does). */
+        close_all_and_render();
         return;
     case XKB_KEY_Return:
     case XKB_KEY_KP_Enter:
@@ -22952,6 +22947,16 @@ toplevel_handle_state(void *data, struct zwlr_foreign_toplevel_handle_v1 *h, str
          * own view consistent in case state events arrive out of order. */
         for (int i = 0; i < g_n_toplevels; i++)
             if (i != idx) g_toplevels[i].activated = 0;
+        /* Focusing a window dismisses every transient surface: the bar's
+         * panels and the jthub overview popup.  The initial state burst
+         * arrives before the bar is configured and must not tear down
+         * anything. */
+        if (g_bar.configured) {
+            /* Keep the on-screen keyboard: it has its own toggle. */
+            close_all_popups();
+            jthub_ctl("quit");
+            render_request();
+        }
     }
     fs_fullscreen_recompute();
 }
@@ -24139,6 +24144,13 @@ main(int argc, char *argv[])
     blue_load();
     poll_init();
     ctl_init();
+    {
+        GSource *hub_src = g_timeout_source_new_seconds(1);
+        g_source_set_callback(hub_src, hub_layer_tick, NULL, NULL);
+        g_source_attach(hub_src, g_sni.glib_ctx ? g_sni.glib_ctx
+                                               : g_main_context_default());
+        g_source_unref(hub_src);
+    }
     theme_send_line("jtlabwc", "tiling get\n");
     main_loop();
     teardown();
