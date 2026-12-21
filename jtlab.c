@@ -6323,11 +6323,13 @@ menu_pos_of_app(int app_idx)
     return -1;
 }
 
-/* The four power actions plus the settings/lock buttons that sit above them.
- * The buttons' hover/hit indices follow the actions so they share state. */
+/* The four power actions with the lock button on top of them, plus the
+ * settings and jarch buttons that sit above that section. The buttons'
+ * hover/hit indices follow the actions so they share state. */
 enum {
     POWER_ACTION_COUNT = 4,
     POWER_SETTINGS_IDX = POWER_ACTION_COUNT,
+    POWER_JARCH_IDX,
     POWER_LOCK_IDX,
 };
 
@@ -6394,12 +6396,13 @@ menu_settings_row_base(void)
     return menu_avatar_band();
 }
 
-/* First power row's y offset within the menu body. Normally bottom-anchored,
- * but never above the settings and lock rows so they cannot overlap. */
+/* First (lock) row's y offset within the menu body for the bottom section.
+ * Normally bottom-anchored, but never above the settings and jarch rows so
+ * they cannot overlap. */
 static double
 menu_power_row_base(double mh_body)
 {
-    double bottom = mh_body - MENU_PADDING - POWER_ACTION_COUNT * POWER_ROW_H;
+    double bottom = mh_body - MENU_PADDING - (POWER_ACTION_COUNT + 1) * POWER_ROW_H;
     double top = menu_settings_row_base() + 2 * POWER_ROW_H + 8;
     return bottom > top ? bottom : top;
 }
@@ -6413,7 +6416,7 @@ calc_menu_height(void)
         double apps_h = 2 * menu_vert_pad() + rows * MENU_ROW_HEIGHT
                         + 2 * menu_search_area();
         double power_h = menu_settings_row_base() + 2 * POWER_ROW_H + 8
-                         + POWER_ACTION_COUNT * POWER_ROW_H + MENU_PADDING;
+                         + (POWER_ACTION_COUNT + 1) * POWER_ROW_H + MENU_PADDING;
         double mid_h = 0;
         if (g_app.n_mid_pinned > 0) {
             double pad, cell, gap;
@@ -13883,6 +13886,28 @@ draw_lock_icon(cairo_t *cr, double cx, double cy)
     cairo_stroke(cr);
 }
 
+/* Shopping bag icon for the jarch button, matching the power/settings icon
+ * style: a stroked bag body with a handle arched over its top edge. */
+static void
+draw_bag_icon(cairo_t *cr, double cx, double cy)
+{
+    cairo_set_source_rgba(cr, COLOR(MENU_FG_HEX), 1.0);
+    cairo_set_line_width(cr, 1.6);
+    cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+
+    double bw = 11.0, bh = 9.0;
+    double bx = cx - bw / 2.0;
+    double by = cy - bh / 2.0 + 1.5;
+    cairo_new_path(cr);
+    rounded_rect(cr, bx, by, bw, bh, 1.5);
+    cairo_stroke(cr);
+
+    cairo_new_path(cr);
+    cairo_arc(cr, cx, by, 3.0, M_PI, 2 * M_PI);
+    cairo_stroke(cr);
+}
+
 /* Profile photo: a circle at the top of the power column, above the power
  * icons. The path and zoom come from ~/.config/jt/profile.config; falls back to
  * a drawn avatar when no photo is set or the file cannot be read, so the column
@@ -15239,8 +15264,9 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
 
         panel_begin(cr, mx, my, mw, mh_body, r, 0, 0.0);
 
-    static const char *power_labels[POWER_ACTION_COUNT + 2] = {
-        "Suspend", "Log out", "Reboot", "Power off", "Settings", "Lock",
+    static const char *power_labels[POWER_ACTION_COUNT + 3] = {
+        "Suspend", "Log out", "Reboot", "Power off", "Settings", "Packages",
+        "Lock",
     };
     double apad = menu_vert_pad() * 2;
     double row_base = menu_power_row_base(mh_body);
@@ -15254,7 +15280,15 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
     draw_settings_icon(cr, mx + POWER_COL_W / 2.0,
                        settings_y + POWER_ROW_H / 2.0);
 
-    double lock_y = settings_y + POWER_ROW_H;
+    double jarch_y = settings_y + POWER_ROW_H;
+    if (g_pmenu.hover == POWER_JARCH_IDX) {
+        draw_hover_row(cr, mx, jarch_y, POWER_COL_W, POWER_ROW_H,
+                       0, MENU_HOVER_A);
+    }
+    draw_bag_icon(cr, mx + POWER_COL_W / 2.0,
+                  jarch_y + POWER_ROW_H / 2.0);
+
+    double lock_y = my + row_base;
     if (g_pmenu.hover == POWER_LOCK_IDX) {
         draw_hover_row(cr, mx, lock_y, POWER_COL_W, POWER_ROW_H,
                        0, MENU_HOVER_A);
@@ -15263,7 +15297,7 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
                    lock_y + POWER_ROW_H / 2.0);
 
     for (int i = 0; i < POWER_ACTION_COUNT; i++) {
-        double row_y = my + row_base + i * POWER_ROW_H;
+        double row_y = my + row_base + (i + 1) * POWER_ROW_H;
 
         if (g_pmenu.hover == i) {
             draw_hover_row(cr, mx, row_y, POWER_COL_W, POWER_ROW_H,
@@ -15469,10 +15503,12 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         double hover_y;
         if (g_pmenu.hover == POWER_SETTINGS_IDX)
             hover_y = my + menu_settings_row_base();
-        else if (g_pmenu.hover == POWER_LOCK_IDX)
+        else if (g_pmenu.hover == POWER_JARCH_IDX)
             hover_y = my + menu_settings_row_base() + POWER_ROW_H;
+        else if (g_pmenu.hover == POWER_LOCK_IDX)
+            hover_y = my + row_base;
         else
-            hover_y = my + row_base + g_pmenu.hover * POWER_ROW_H;
+            hover_y = my + row_base + (g_pmenu.hover + 1) * POWER_ROW_H;
         double tx = mx + POWER_COL_W + 8;
         double ty = hover_y + (POWER_ROW_H - th) / 2.0 - 3;
         double tw_w = tw + 12;
@@ -20047,12 +20083,13 @@ menu_power_hit_test(double px, double py)
     if (in_rect(px, py, mx, settings_y, POWER_COL_W, POWER_ROW_H))
         return POWER_SETTINGS_IDX;
     if (in_rect(px, py, mx, settings_y + POWER_ROW_H, POWER_COL_W, POWER_ROW_H))
-        return POWER_LOCK_IDX;
+        return POWER_JARCH_IDX;
     double row_base = menu_power_row_base(mh_body);
     if (!in_rect(px, py, mx, my + row_base,
-                 POWER_COL_W, POWER_ACTION_COUNT * POWER_ROW_H)) return -1;
+                 POWER_COL_W, (POWER_ACTION_COUNT + 1) * POWER_ROW_H)) return -1;
     int row = (int)((py - my - row_base) / POWER_ROW_H);
-    if (row >= 0 && row < POWER_ACTION_COUNT) return row;
+    if (row == 0) return POWER_LOCK_IDX;
+    if (row >= 1 && row <= POWER_ACTION_COUNT) return row - 1;
     return -1;
 }
 
@@ -21666,6 +21703,12 @@ pointer_press_menu(uint32_t button, uint32_t time)
                 menu_close(&g_bar);
                 return 1;
             }
+            if (prow == POWER_JARCH_IDX) {
+                static int64_t launched_at_ms;
+                launch_or_focus_app("jarch", JARCH_CMD, &launched_at_ms);
+                menu_close(&g_bar);
+                return 1;
+            }
             if (prow == POWER_LOCK_IDX) {
                 static int64_t lock_launched_at_ms;
                 if (now_ms() - lock_launched_at_ms > 1500) {
@@ -21679,7 +21722,7 @@ pointer_press_menu(uint32_t button, uint32_t time)
                 }
                 return 1;
             }
-            if (prow >= 0) {
+            if (prow >= 0 && prow < POWER_ACTION_COUNT) {
                 static const char *power_cmds_systemd[POWER_ACTION_COUNT] = {
                     "systemctl suspend",
                     "loginctl terminate-user $USER",

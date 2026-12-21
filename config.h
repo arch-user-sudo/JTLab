@@ -120,6 +120,9 @@
 /* Settings GUI. The gear below the profile photo in the app menu's power
  * column toggles it. */
 #define SETTINGS_CMD    "/usr/local/bin/jtsettings"
+/* Package manager GUI. The shopping-bag button under the gear toggles it:
+ * a running window is focused, otherwise it is spawned. */
+#define JARCH_CMD       "/usr/local/bin/jarch"
 /* Screen locker. Launched with the current wallpaper accent like the other
  * companion GUIs. */
 #define LOCK_CMD        "/usr/local/bin/jtgreeter --lock"
