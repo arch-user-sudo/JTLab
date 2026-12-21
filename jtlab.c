@@ -12793,13 +12793,11 @@ wlp_toggle_power(void)
     if (g_wlp.enabled) {
         if (g_wlp.cur_wallpaper[0])
             wlp_set_wallpaper(g_wlp.cur_wallpaper);
-        run_cmd("notify-send 'Wallpaper' 'Enabled'", 0);
     } else {
         /* Not a destroy: the surface stays mapped, just emptied, so flipping
          * the switch back on only has to repaint. */
         for (int i = 0; i < g_n_outputs; i++)
             bg_paint_output(g_outputs[i], NULL);
-        run_cmd("notify-send 'Wallpaper' 'Disabled'", 0);
     }
     theme_update_from_wallpaper();
     wlp_save_wallpaper(g_wlp.cur_wallpaper);
