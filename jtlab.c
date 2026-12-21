@@ -12742,11 +12742,6 @@ wlp_set_wallpaper_user(const char *path)
     wlp_set_wallpaper(path);
     wlp_save_wallpaper(path);
     theme_update_from_wallpaper();
-
-    char notify_cmd[600];
-    snprintf(notify_cmd, sizeof(notify_cmd),
-             "notify-send 'Wallpaper Changed' '%s'", path);
-    run_cmd(notify_cmd, 0);
 }
 
 static void
