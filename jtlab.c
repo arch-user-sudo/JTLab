@@ -553,8 +553,41 @@ content_epoch_bump(void)
     atomic_fetch_add(&g_content_epoch, 1);
 }
 
+/* What a hover is over. A tagged value rather than a bare index, so a
+ * pinned app and a taskbar group cannot be mistaken for each other and no
+ * index range is reserved. The power-menu tooltip reuses the type with
+ * HOVER_POWER. */
+enum hover_kind {
+    HOVER_NONE = 0,
+    HOVER_PINNED,
+    HOVER_GROUP,
+    HOVER_POWER,
+};
+
+struct hover_target {
+    enum hover_kind kind;
+    int index;
+};
+
+static const struct hover_target hover_none = { HOVER_NONE, -1 };
+
+static int
+hover_target_eq(struct hover_target a, struct hover_target b)
+{
+    if (a.kind != b.kind) return 0;
+    return a.kind == HOVER_NONE || a.index == b.index;
+}
+
+/* A negative index always means "nothing hovered", so callers can pass the
+ * raw hit-test result without special-casing misses. */
+static struct hover_target
+hover_make(enum hover_kind kind, int index)
+{
+    return index < 0 ? hover_none : (struct hover_target){ kind, index };
+}
+
 struct hover_delay {
-    int target;
+    struct hover_target target;
     int shown;
     guint timer;            /* delayed show, still a real GLib timeout */
     AnimSrc *anim_src;      /* 150ms reveal, ticked on the frame clock */
@@ -562,10 +595,10 @@ struct hover_delay {
     int64_t show_us;
     /* Optional: consume the target instead of showing a tooltip. Returns
      * nonzero when it handled the hover (e.g. opened a preview popup). */
-    int (*fire)(int target);
+    int (*fire)(struct hover_target target);
 };
 
-static int bar_app_tip_fire(int target);
+static int bar_app_tip_fire(struct hover_target target);
 
 struct power_menu {
     int hover;
@@ -574,10 +607,10 @@ struct power_menu {
 
 static struct power_menu g_pmenu = {
     .hover = -1,
-    .tip = { .target = -1, .needs_render = &g_bar.menu_ps.needs_render },
+    .tip = { .target = { HOVER_NONE, -1 }, .needs_render = &g_bar.menu_ps.needs_render },
 };
 static struct hover_delay g_bar_app_tip = {
-    .target = -1,
+    .target = { HOVER_NONE, -1 },
     .needs_render = &g_bar.fly_ps.needs_render,
     .fire = bar_app_tip_fire,
 };
@@ -696,10 +729,9 @@ struct group_popup {
     int focus_on_leave_idx;
     /* Opened by hovering an app icon (not a click): takes no xdg_popup grab
      * and goes away once the pointer leaves the bar and the popup. hover_src
-     * is the bar target that opened it, in the bar_app_tip encoding (pinned
-     * index, or 10000 + taskbar group index). */
+     * is the bar target that opened it. */
     int hover_opened;
-    int hover_src;
+    struct hover_target hover_src;
     guint hover_close_timer;
     struct gpopup_preview *previews[MAX_WINDOWS_PER_GROUP];
     double anim_x, anim_w, anim_h, anim_scroll;
@@ -719,7 +751,7 @@ struct group_popup {
 #define GPOPUP_PREVIEW_ICON 48
 #define GPOPUP_PREVIEW_GAP 8
 
-static struct group_popup g_gpopup = { .hover_src = -1 };
+static struct group_popup g_gpopup = { .hover_src = { HOVER_NONE, -1 } };
 
 struct close_popup {
     int open;
@@ -839,15 +871,24 @@ static PangoLayout *g_clock_layout;
 static cairo_t *g_clock_bound_cr;
 static char g_clock_prev[24] = "";
 
-static PangoLayout *
-pango_ctx_layout(cairo_t *cr)
+/* One shared Pango context for every layout in the bar: created from the
+ * first cairo context that needs it, with antialiasing disabled once.
+ * Every layout-creating site goes through this. */
+static PangoContext *
+pango_ctx_get(cairo_t *cr)
 {
     if (!g_pango_ctx) {
         g_pango_ctx = pango_cairo_create_context(cr);
         if (g_pango_ctx)
             pango_context_no_antialias(g_pango_ctx);
     }
-    if (!g_pango_ctx) return NULL;
+    return g_pango_ctx;
+}
+
+static PangoLayout *
+pango_ctx_layout(cairo_t *cr)
+{
+    if (!pango_ctx_get(cr)) return NULL;
     PangoLayout *pl = pango_layout_new(g_pango_ctx);
     if (!pl) return NULL;
     pango_cairo_update_layout(cr, pl);
@@ -857,12 +898,7 @@ pango_ctx_layout(cairo_t *cr)
 static PangoLayout *
 clock_layout(cairo_t *cr)
 {
-    if (!g_pango_ctx) {
-        g_pango_ctx = pango_cairo_create_context(cr);
-        if (g_pango_ctx)
-            pango_context_no_antialias(g_pango_ctx);
-    }
-    if (!g_pango_ctx) return NULL;
+    if (!pango_ctx_get(cr)) return NULL;
     if (!g_clock_layout) {
         g_clock_layout = pango_layout_new(g_pango_ctx);
         if (!g_clock_layout) return NULL;
@@ -3442,6 +3478,17 @@ static struct {
     .clock_fd = -1,
 };
 
+/* The bar's private GLib context, created on first use and made the thread
+ * default so sources created by libraries (GDBus, GSocketService, Soup...)
+ * land on the context the main loop actually iterates. */
+static void
+glib_ctx_ensure(void)
+{
+    if (g_sni.glib_ctx) return;
+    g_sni.glib_ctx = g_main_context_new();
+    g_main_context_push_thread_default(g_sni.glib_ctx);
+}
+
 /* ---- frame-clocked animation driver -------------------------------------
  * Animation values used to be stepped by 16ms GLib timers, which land at
  * arbitrary phases relative to vblank. Instead, register every animation
@@ -3899,6 +3946,20 @@ transition_cancel(struct transition *t)
     if (t->flag) *t->flag = 1;
 }
 
+/* Shared tail of every transition_begin_*(): arm the ease at the current y
+ * towards its target and hand it to the frame clock. */
+static void
+transition_run(struct transition *t)
+{
+    t->start_y = t->y;
+    t->last_flag_y = t->y;
+    t->start_us = g_get_monotonic_time();
+    t->adv_last_us = t->start_us;
+    t->adv_elapsed = 0.0;
+    if (t->flag) *t->flag = 1;
+    transition_start(t);
+}
+
 static void
 transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
 {
@@ -3913,13 +3974,7 @@ transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
     t->active = 1;
     t->y = dist;
     t->y_target = 0.0;
-    t->start_y = t->y;
-    t->last_flag_y = t->y;
-    t->start_us = g_get_monotonic_time();
-    t->adv_last_us = t->start_us;
-    t->adv_elapsed = 0.0;
-    if (t->flag) *t->flag = 1;
-    transition_start(t);
+    transition_run(t);
 }
 
 /* Ease live content back out without a snapshot. Used by a popup that owns
@@ -3942,13 +3997,7 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
     t->active = 1;
     t->y = 0.0;
     t->y_target = dist;
-    t->start_y = t->y;
-    t->last_flag_y = t->y;
-    t->start_us = g_get_monotonic_time();
-    t->adv_last_us = t->start_us;
-    t->adv_elapsed = 0.0;
-    if (t->flag) *t->flag = 1;
-    transition_start(t);
+    transition_run(t);
 }
 
 /* Capture the live surface and ease it out. Returns 1 when a transition was
@@ -3982,13 +4031,7 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->active = 1;
     t->y = 0.0;
     t->y_target = dist;
-    t->start_y = t->y;
-    t->last_flag_y = t->y;
-    t->start_us = g_get_monotonic_time();
-    t->adv_last_us = t->start_us;
-    t->adv_elapsed = 0.0;
-    if (t->flag) *t->flag = 1;
-    transition_start(t);
+    transition_run(t);
     return 1;
 }
 
@@ -5086,10 +5129,7 @@ static const char tray_watcher_xml[] =
 static void
 tray_init(void)
 {
-    if (!g_sni.glib_ctx) {
-        g_sni.glib_ctx = g_main_context_new();
-        g_main_context_push_thread_default(g_sni.glib_ctx);
-    }
+    glib_ctx_ensure();
 
     if (g_sni.dbus_conn)
         return;
@@ -5865,6 +5905,7 @@ theme_broadcast_rainbow(int on)
     theme_send_line("jtimv", msg);
     theme_send_line("jtfiles", msg);
     theme_send_line("jterm", msg);
+    theme_send_line("jthub", msg);
     theme_send_line("jtsettings", msg);
     theme_send_line("jtlabwc", msg);
     theme_send_line("jtcontrold", msg);
@@ -7188,16 +7229,16 @@ static void close_sibling_popups_keep_osk(void);
 static void close_siblings_for_popup(void);
 static void close_all_popups(void);
 
-static void hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms);
+static void hover_delay_set(struct hover_delay *d, struct hover_target target, unsigned delay_ms);
 
 static void
-gpopup_open(int group_idx, double x, int hover_src)
+gpopup_open(int group_idx, double x, struct hover_target hover_src)
 {
     close_siblings_for_popup();
     /* Claim hover ownership before the surface is sized/created: the strip
      * decides whether it can skip the xdg_popup grab from these flags, and a
      * grab would steal keyboard focus from the active app. */
-    g_gpopup.hover_opened = hover_src >= 0;
+    g_gpopup.hover_opened = hover_src.kind != HOVER_NONE;
     g_gpopup.hover_src = hover_src;
     struct taskbar_group *g = &g_box.taskbar_groups[group_idx];
     /* gpopup_fill_preview() sorts its array in place; don't reorder the
@@ -7206,11 +7247,11 @@ gpopup_open(int group_idx, double x, int hover_src)
     int n = g->n_windows < MAX_WINDOWS_PER_GROUP ? g->n_windows : MAX_WINDOWS_PER_GROUP;
     for (int i = 0; i < n; i++) windows[i] = g->windows[i];
     gpopup_fill_preview(g->n_windows, windows, NULL, x + g->w / 2.0, 0);
-    hover_delay_set(&g_bar_app_tip, -1, 0);
+    hover_delay_set(&g_bar_app_tip, hover_none, 0);
 }
 
 static void
-gpopup_open_pinned(int pinned_idx, double x, int hover_src)
+gpopup_open_pinned(int pinned_idx, double x, struct hover_target hover_src)
 {
     const struct app_entry *a = &g_app.apps[g_app.pinned[pinned_idx]];
     int windows[MAX_WINDOWS_PER_GROUP];
@@ -7219,10 +7260,10 @@ gpopup_open_pinned(int pinned_idx, double x, int hover_src)
     close_siblings_for_popup();
     /* Claim hover ownership before the surface is sized/created: see
      * gpopup_open(). */
-    g_gpopup.hover_opened = hover_src >= 0;
+    g_gpopup.hover_opened = hover_src.kind != HOVER_NONE;
     g_gpopup.hover_src = hover_src;
     gpopup_fill_preview(count, windows, NULL, x + g_box.pl[pinned_idx].w / 2.0, 0);
-    hover_delay_set(&g_bar_app_tip, -1, 0);
+    hover_delay_set(&g_bar_app_tip, hover_none, 0);
 }
 
 static void
@@ -7379,7 +7420,7 @@ gpopup_close(void)
     gpopup_anim_stop();
     gpopup_hover_close_cancel();
     g_gpopup.hover_opened = 0;
-    g_gpopup.hover_src = -1;
+    g_gpopup.hover_src = hover_none;
     g_gpopup.open = 0;
     g_gpopup.scroll_drag = 0;
     gpopup_clear_hover();
@@ -7554,7 +7595,7 @@ gpopup_open_jk_preview(void)
     /* The all-windows preview is keyboard-driven and grabbed: it is not the
      * hover preview, so drop any hover ownership a predecessor had. */
     g_gpopup.hover_opened = 0;
-    g_gpopup.hover_src = -1;
+    g_gpopup.hover_src = hover_none;
     g_gpopup.hover_idx = 0;
     int sel = -1;
     if (prev_ext >= 0) {
@@ -8846,10 +8887,7 @@ radio_subscribe_all(void)
 static void
 radio_ensure(void)
 {
-    if (!g_sni.glib_ctx) {
-        g_sni.glib_ctx = g_main_context_new();
-        g_main_context_push_thread_default(g_sni.glib_ctx);
-    }
+    glib_ctx_ensure();
     if (!g_radio.cancel)
         g_radio.cancel = g_cancellable_new();
     if (!g_radio.bus) {
@@ -10048,6 +10086,22 @@ static struct scroll_anim notif_anim;
 
 static void wlp_finish_close(void);
 
+/* Every hover target of the notification sheet in one place: the three paths
+ * that leave it (state clear, animated close, pointer leaving the surface)
+ * reset exactly the same set. */
+static void
+npop_clear_hover(void)
+{
+    g_npop.hover_row = -1;
+    g_npop.hover_trash = 0;
+    g_npop.hover_clear = 0;
+    g_npop.hover_ctrl = -1;
+    g_npop.hover_action = -1;
+    g_npop.hover_night = 0;
+    g_npop.hover_night_toggle = 0;
+    g_npop.hover_radio = -1;
+}
+
 /* Shared teardown for the notification sheet: drop any running scroll/slide,
  * reset the hover targets and let the wallpaper picker re-anchor. */
 static void
@@ -10061,14 +10115,7 @@ notifpop_clear_state(void)
     g_npop.closing = 0;
     g_nl.visible = 0;
     g_nl.dragging = 0;
-    g_npop.hover_row = -1;
-    g_npop.hover_trash = 0;
-    g_npop.hover_clear = 0;
-    g_npop.hover_ctrl = -1;
-    g_npop.hover_action = -1;
-    g_npop.hover_night = 0;
-    g_npop.hover_night_toggle = 0;
-    g_npop.hover_radio = -1;
+    npop_clear_hover();
     wlp_reposition();
 }
 
@@ -10123,14 +10170,7 @@ notifpop_close(void)
     g_npop_slide_pending = 0;
     g_nl.visible = 0;
     g_nl.dragging = 0;
-    g_npop.hover_row = -1;
-    g_npop.hover_trash = 0;
-    g_npop.hover_clear = 0;
-    g_npop.hover_ctrl = -1;
-    g_npop.hover_action = -1;
-    g_npop.hover_night = 0;
-    g_npop.hover_night_toggle = 0;
-    g_npop.hover_radio = -1;
+    npop_clear_hover();
     wlp_reposition();
 
     double dist = g_bar.width - g_npop.x;
@@ -10565,14 +10605,7 @@ notifpop_hover_refresh(int on_bar)
         g_npop.hover_radio = on_bar
             ? notifpop_radio_hit_test(g_pointer.x, g_pointer.y) : -1;
     } else {
-        g_npop.hover_row = -1;
-        g_npop.hover_trash = 0;
-        g_npop.hover_clear = 0;
-        g_npop.hover_ctrl = -1;
-        g_npop.hover_action = -1;
-        g_npop.hover_night = 0;
-        g_npop.hover_night_toggle = 0;
-        g_npop.hover_radio = -1;
+        npop_clear_hover();
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
            old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl ||
@@ -12740,12 +12773,7 @@ wlp_name_layout_ensure(struct wall_entry *e, cairo_t *cr)
         pango_cairo_update_layout(cr, e->name_layout);
         return;
     }
-    if (!g_pango_ctx) {
-        g_pango_ctx = pango_cairo_create_context(cr);
-        if (g_pango_ctx)
-            pango_context_no_antialias(g_pango_ctx);
-    }
-    if (!g_pango_ctx) return;
+    if (!pango_ctx_get(cr)) return;
     g_clear_object(&e->name_layout);
     e->name_layout = pango_layout_new(g_pango_ctx);
     if (!e->name_layout) return;
@@ -12922,12 +12950,7 @@ notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
         return;
     }
 
-    if (!g_pango_ctx) {
-        g_pango_ctx = pango_cairo_create_context(cr);
-        if (g_pango_ctx)
-            pango_context_no_antialias(g_pango_ctx);
-    }
-    if (!g_pango_ctx) return;
+    if (!pango_ctx_get(cr)) return;
 
     notif_entry_layouts_drop(e);
     e->title_layout = pango_layout_new(g_pango_ctx);
@@ -14193,10 +14216,7 @@ art_download_finish(GObject *src, GAsyncResult *res, gpointer data)
 static SoupSession *
 jtlab_soup_session(void)
 {
-    if (!g_sni.glib_ctx) {
-        g_sni.glib_ctx = g_main_context_new();
-        g_main_context_push_thread_default(g_sni.glib_ctx);
-    }
+    glib_ctx_ensure();
     if (!g_wx.session) {
         g_wx.session = soup_session_new_with_options("timeout", 15, NULL);
         if (g_wx.session)
@@ -15116,12 +15136,7 @@ menu_app_name_layout_ensure(struct app_entry *a, cairo_t *cr,
         pango_cairo_update_layout(cr, a->name_layout);
         return;
     }
-    if (!g_pango_ctx) {
-        g_pango_ctx = pango_cairo_create_context(cr);
-        if (g_pango_ctx)
-            pango_context_no_antialias(g_pango_ctx);
-    }
-    if (!g_pango_ctx) return;
+    if (!pango_ctx_get(cr)) return;
 
     g_clear_object(&a->name_layout);
     a->name_layout = pango_layout_new(g_pango_ctx);
@@ -15400,7 +15415,9 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
         cairo_restore(cr);
     }
 
-    if (g_pmenu.hover >= 0 && g_pmenu.tip.shown && g_pmenu.tip.target == g_pmenu.hover) {
+    if (g_pmenu.hover >= 0 && g_pmenu.tip.shown &&
+        g_pmenu.tip.target.kind == HOVER_POWER &&
+        g_pmenu.tip.target.index == g_pmenu.hover) {
         const char *label = power_labels[g_pmenu.hover];
         pango_layout_set_text(pl, label, -1);
         int tw, th;
@@ -15763,15 +15780,16 @@ static const size_t osk_row_counts[OSK_ROWS] = {
 static const char *
 bar_app_tip_label(double *cx)
 {
-    if (!g_bar_app_tip.shown || g_bar_app_tip.target < 0) return NULL;
-    if (g_bar_app_tip.target < 10000) {
-        int i = g_bar_app_tip.target;
+    struct hover_target target = g_bar_app_tip.target;
+    if (!g_bar_app_tip.shown || target.kind == HOVER_NONE) return NULL;
+    if (target.kind == HOVER_PINNED) {
+        int i = target.index;
         if (i >= 0 && i < g_box.n_pl && g_app.pinned[i] < g_app.n_apps) {
             if (cx) *cx = g_box.pl[i].x + g_box.pl[i].w / 2.0;
             return g_app.apps[g_app.pinned[i]].name;
         }
-    } else {
-        int gi = g_bar_app_tip.target - 10000;
+    } else if (target.kind == HOVER_GROUP) {
+        int gi = target.index;
         if (gi >= 0 && gi < g_box.n_taskbar_groups) {
             struct taskbar_group *tg = &g_box.taskbar_groups[gi];
             if (cx) *cx = tg->x + tg->w / 2.0;
@@ -16733,7 +16751,7 @@ draw_close_button(cairo_t *cr, double xc, double yc, int hovered)
  * edge sits at the bar's top -- bar_y_offset() is that surface's height and
  * is what panels bottom-anchor against. */
 static void
-flyout_draw(cairo_t *cr, PangoLayout *pl)
+flyout_draw_group_popup(cairo_t *cr, PangoLayout *pl)
 {
     if (g_gpopup.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         if (g_gpopup.animating) gpopup_anim_advance();
@@ -16904,7 +16922,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_ctx_menu(cairo_t *cr, PangoLayout *pl)
+{
     if (g_cpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_cpop.x;
         double py = g_cpop.y;
@@ -16937,7 +16959,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_tray_menu(cairo_t *cr, PangoLayout *pl)
+{
     if (g_tm.open && g_tm.n_row > 0 && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_tm.x;
         double py = g_tm.y;
@@ -17009,7 +17035,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_volume(cairo_t *cr, PangoLayout *pl)
+{
     if (g_volpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         if (g_box.audio_present)
             audio_snapshot(&g_box.vol_snap);
@@ -17139,7 +17169,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_workspaces(cairo_t *cr, PangoLayout *pl)
+{
     if (g_wspop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         double px = g_wspop.x;
         double py = g_wspop.y;
@@ -17180,7 +17214,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         }
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_calendar(cairo_t *cr, PangoLayout *pl)
+{
     if (g_calpop.open && g_popup_queued != POPUP_QUEUED_FLYOUT) {
         static const char *mon_names[12] = {
             "January", "February", "March", "April", "May", "June",
@@ -17299,7 +17337,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
 
         cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
+{
     if (g_npop.open) {
         /* The notification sheet owns a horizontal transition from the right
          * edge of the output, isolated from the strip's own vertical ease. */
@@ -17495,22 +17537,27 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
                     cairo_arc(cr, ix + WS_WP_ICON - 4, iy + 4, 1.5, 0, 2 * M_PI);
                     cairo_fill(cr);
                 } else {
-                    /* camera */
-                    double cam_h = WS_WP_ICON - 6;
-                    double cam_y = iy + (WS_WP_ICON - cam_h) / 2.0;
-                    double cam_w = WS_WP_ICON - 2;
-                    double cam_x = ix + 1;
-                    cairo_new_path(cr);
-                    rounded_rect(cr, cam_x, cam_y, cam_w, cam_h, 2);
+                    /* camera: jthub's ICON_SCREENSHOT glyph, designed on a
+                     * 24x24 grid and scaled into the icon box. The scale
+                     * would shrink the stroke too, so compensate to keep the
+                     * bar's line weight. */
+                    double sc = WS_WP_ICON / 24.0;
+                    cairo_save(cr);
+                    cairo_translate(cr, ix, iy);
+                    cairo_scale(cr, sc, sc);
+                    cairo_set_line_width(cr, WS_ICON_LW / sc);
+                    cairo_rectangle(cr, 3, 7, 18, 12);
                     cairo_stroke(cr);
                     cairo_new_path(cr);
-                    cairo_arc(cr, cam_x + cam_w / 2.0, cam_y + cam_h / 2.0 + 1, 2.8, 0, 2 * M_PI);
+                    cairo_arc(cr, 12, 13, 3.4, 0, 2 * M_PI);
                     cairo_stroke(cr);
                     cairo_new_path(cr);
-                    cairo_move_to(cr, cam_x + cam_w - 5, cam_y);
-                    cairo_line_to(cr, cam_x + cam_w - 3, cam_y - 2);
-                    cairo_line_to(cr, cam_x + cam_w - 1, cam_y);
+                    cairo_move_to(cr, 8.5, 7);
+                    cairo_line_to(cr, 9.5, 4.5);
+                    cairo_line_to(cr, 14.5, 4.5);
+                    cairo_line_to(cr, 15.5, 7);
                     cairo_stroke(cr);
+                    cairo_restore(cr);
                 }
 
                 sys_draw_text(cr, ix + WS_WP_ICON + 7, by, btn_w - (WS_WP_ICON + 20), NOTIF_ACTION_H,
@@ -17558,7 +17605,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
         if (npop_slide)
             cairo_restore(cr);
     }
+}
 
+static void
+flyout_draw_wallpaper(cairo_t *cr, PangoLayout *pl)
+{
     if (g_wlp.open) {
         int wlp_animate = (g_wlp_trans.active || g_wlp.closing) &&
                           !g_snap_capture;
@@ -17581,7 +17632,11 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             cairo_restore(cr);
         }
     }
+}
 
+static void
+flyout_draw_app_tip(cairo_t *cr, PangoLayout *pl)
+{
     {
         double cx = 0;
         const char *tip = bar_app_tip_label(&cx);
@@ -17622,6 +17677,20 @@ flyout_draw(cairo_t *cr, PangoLayout *pl)
             pango_cairo_show_layout(cr, pl);
         }
     }
+}
+
+static void
+flyout_draw(cairo_t *cr, PangoLayout *pl)
+{
+    flyout_draw_group_popup(cr, pl);
+    flyout_draw_ctx_menu(cr, pl);
+    flyout_draw_tray_menu(cr, pl);
+    flyout_draw_volume(cr, pl);
+    flyout_draw_workspaces(cr, pl);
+    flyout_draw_calendar(cr, pl);
+    flyout_draw_notifications(cr, pl);
+    flyout_draw_wallpaper(cr, pl);
+    flyout_draw_app_tip(cr, pl);
 }
 
 static void
@@ -19362,8 +19431,14 @@ flyout_update_size(struct bar *b)
 {
     if (!b->configured) return;
     int h = flyout_other_height();
-    /* A flyout opening supersedes a menu open queued behind a close ease. */
-    if (h > 0 && g_popup_queued == POPUP_QUEUED_MENU)
+    /* A flyout opening supersedes a menu open queued behind a close ease.
+     * A panel that is merely easing out still counts in h -- the wallpaper
+     * picker keeps its open flag until its slide finishes -- so only drop
+     * the queue when something is actually staying open. Otherwise closing
+     * the sheet and the picker together (menu click) loses the queued menu
+     * open after the first of the two closes completes. */
+    if (h > 0 && !g_npop.closing && !g_wlp.closing &&
+        g_popup_queued == POPUP_QUEUED_MENU)
         g_popup_queued = POPUP_QUEUED_NONE;
     if (h > 0)
         g_fly_panel_h = h;
@@ -20738,7 +20813,7 @@ hover_delay_clear(struct hover_delay *d)
         anim_src_destroy(d->anim_src);
         d->anim_src = NULL;
     }
-    d->target = -1;
+    d->target = hover_none;
     d->shown = 0;
     d->show_us = 0;
 }
@@ -20771,7 +20846,7 @@ hover_delay_fire(void *data)
     if (d->fire && d->fire(d->target)) {
         /* The callback replaced the tooltip with a popup (or the popup was
          * already showing); nothing left to reveal. */
-        d->target = -1;
+        d->target = hover_none;
         return G_SOURCE_REMOVE;
     }
     d->shown = 1;
@@ -20787,9 +20862,9 @@ hover_delay_fire(void *data)
 }
 
 static void
-hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms)
+hover_delay_set(struct hover_delay *d, struct hover_target target, unsigned delay_ms)
 {
-    if (d->target == target)
+    if (hover_target_eq(d->target, target))
         return;
     if (d->timer) {
         GSource *s = g_sni.glib_ctx ?
@@ -20805,7 +20880,7 @@ hover_delay_set(struct hover_delay *d, int target, unsigned delay_ms)
     d->shown = 0;
     d->show_us = 0;
     popup_size_changed();
-    if (target < 0) {
+    if (target.kind == HOVER_NONE) {
         hover_delay_render(d);
         return;
     }
@@ -20829,7 +20904,8 @@ menu_hover_refresh(int on_menu)
         else
             g_pointer.hover_mid_pinned_idx = on_menu ? midpinned_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_pmenu.hover = on_menu ? menu_power_hit_test(g_pointer.x, g_pointer.y) : -1;
-        hover_delay_set(&g_pmenu.tip, g_pmenu.hover, HOVER_TIP_DELAY_MS);
+        hover_delay_set(&g_pmenu.tip, hover_make(HOVER_POWER, g_pmenu.hover),
+                        HOVER_TIP_DELAY_MS);
         int pos = menu_pos_of_app(g_pointer.hover_menu_idx);
         if (pos >= 0) g_app.menu_sel = pos;
     } else {
@@ -20897,11 +20973,11 @@ bar_hover_refresh(int on_bar, int on_fly)
         was_tiling_hover = g_pointer.hover_tiling;
     }
     {
-        int hover_target = -1;
+        struct hover_target hover_target = hover_none;
         if (g_pointer.hover_pinned_idx >= 0)
-            hover_target = g_pointer.hover_pinned_idx;
+            hover_target = hover_make(HOVER_PINNED, g_pointer.hover_pinned_idx);
         else if (g_pointer.hover_taskbar_idx >= 0)
-            hover_target = 10000 + g_pointer.hover_taskbar_idx;
+            hover_target = hover_make(HOVER_GROUP, g_pointer.hover_taskbar_idx);
 
         /* A hover-opened group preview follows the pointer: cancel its
          * pending dismissal while the pointer is on our surfaces, drop it as
@@ -20910,23 +20986,25 @@ bar_hover_refresh(int on_bar, int on_fly)
         if (g_gpopup.open && g_gpopup.hover_opened) {
             if (on_bar || on_fly) {
                 gpopup_hover_close_cancel();
-                if (on_bar && hover_target >= 0 &&
-                    hover_target != g_gpopup.hover_src &&
-                    (hover_target >= 10000 || pinned_running(hover_target)))
+                if (on_bar && hover_target.kind != HOVER_NONE &&
+                    !hover_target_eq(hover_target, g_gpopup.hover_src) &&
+                    (hover_target.kind == HOVER_GROUP ||
+                     pinned_running(hover_target.index)))
                     gpopup_close();
             } else {
                 gpopup_hover_close_schedule();
             }
         }
 
-        int tip_target = hover_target;
-        if (tip_target >= 0 && g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
-            g_gpopup.focus_on_leave_idx < 0) {
+        struct hover_target tip_target = hover_target;
+        if (tip_target.kind != HOVER_NONE && g_gpopup.open &&
+            g_gpopup.mode == GPOPUP_PREVIEW && g_gpopup.focus_on_leave_idx < 0) {
             int same = 0;
-            if (g_gpopup.hover_opened && g_gpopup.hover_src == tip_target) {
+            if (g_gpopup.hover_opened &&
+                hover_target_eq(g_gpopup.hover_src, tip_target)) {
                 same = 1;
-            } else if (tip_target < 10000) {
-                int pi = tip_target;
+            } else if (tip_target.kind == HOVER_PINNED) {
+                int pi = tip_target.index;
                 if (pi < g_app.n_pinned && g_app.pinned[pi] < g_app.n_apps) {
                     int wins[MAX_WINDOWS_PER_GROUP];
                     int count = windows_of_app(&g_app.apps[g_app.pinned[pi]], wins,
@@ -20934,8 +21012,8 @@ bar_hover_refresh(int on_bar, int on_fly)
                     same = (count == g_gpopup.n_windows &&
                             memcmp(wins, g_gpopup.windows, (size_t)count * sizeof(int)) == 0);
                 }
-            } else {
-                int gi = tip_target - 10000;
+            } else if (tip_target.kind == HOVER_GROUP) {
+                int gi = tip_target.index;
                 if (gi >= 0 && gi < g_box.n_taskbar_groups) {
                     struct taskbar_group *g = &g_box.taskbar_groups[gi];
                     same = (g->n_windows == g_gpopup.n_windows &&
@@ -20943,14 +21021,15 @@ bar_hover_refresh(int on_bar, int on_fly)
                                    (size_t)g->n_windows * sizeof(int)) == 0);
                 }
             }
-            if (same) tip_target = -1;
+            if (same) tip_target = hover_none;
         }
         /* Hovering a grouped/pinned app: capture its previews now, so the
          * hover-opened panel (or the click that opens it) draws thumbnails
          * on the first animated frame. */
-        if (tip_target >= 0 && tip_target != g_bar_app_tip.target) {
-            if (tip_target < 10000) {
-                int pi = tip_target;
+        if (tip_target.kind != HOVER_NONE &&
+            !hover_target_eq(tip_target, g_bar_app_tip.target)) {
+            if (tip_target.kind == HOVER_PINNED) {
+                int pi = tip_target.index;
                 if (pi >= 0 && pi < g_app.n_pinned &&
                     g_app.pinned[pi] >= 0 && g_app.pinned[pi] < g_app.n_apps) {
                     int wins[MAX_WINDOWS_PER_GROUP];
@@ -20959,8 +21038,8 @@ bar_hover_refresh(int on_bar, int on_fly)
                     if (count > 0)
                         gpopup_preview_preload_wlr(wins, count, 1);
                 }
-            } else {
-                int gi = tip_target - 10000;
+            } else if (tip_target.kind == HOVER_GROUP) {
+                int gi = tip_target.index;
                 if (gi >= 0 && gi < g_box.n_taskbar_groups) {
                     struct taskbar_group *g = &g_box.taskbar_groups[gi];
                     if (g->n_windows > 0)
@@ -21143,108 +21222,93 @@ pointer_handle_motion(void *data, struct wl_pointer *pointer,
 }
 
 static void
-pointer_handle_button(void *data, struct wl_pointer *pointer,
-                      uint32_t serial, uint32_t time, uint32_t button,
-                      uint32_t state)
+pointer_button_release(uint32_t button, uint32_t time)
 {
-    (void)data; (void)pointer; (void)time;
-    g_pointer.last_serial = serial;
-    content_epoch_bump();
-
-    if (shot_handle_button(button, state)) return;
-
-    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
-        if (button == BTN_LEFT) {
-            osk_key_release();
-            g_volpop.dragging = 0;
-            g_gpopup.scroll_drag = 0;
-            if (g_nl.dragging) {
-                /* The filter already tracked every motion event, so the
-                 * release only has to persist the final value. */
-                g_nl.dragging = 0;
-                blue_save();
+    if (button == BTN_LEFT) {
+        osk_key_release();
+        g_volpop.dragging = 0;
+        g_gpopup.scroll_drag = 0;
+        if (g_nl.dragging) {
+            /* The filter already tracked every motion event, so the
+             * release only has to persist the final value. */
+            g_nl.dragging = 0;
+            blue_save();
+            render_request();
+        }
+        if (g_pointer.mid_drag_idx >= 0) {
+            int was_moved = g_pointer.mid_drag_moved;
+            int idx = g_pointer.mid_drag_idx;
+            mid_drag_reset();
+            if (was_moved) {
                 render_request();
-            }
-            if (g_pointer.mid_drag_idx >= 0) {
-                int was_moved = g_pointer.mid_drag_moved;
-                int idx = g_pointer.mid_drag_idx;
-                mid_drag_reset();
-                if (was_moved) {
-                    render_request();
-                } else if (popup_coords_safe(time) && g_bar.menu_open && !g_ctx.open &&
-                           on_menu_surface()) {
-                    int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
-                    if (midi == idx && midi >= 0 && midi < g_app.n_mid_pinned) {
-                        int app_idx = g_app.mid_pinned[midi];
-                        if (app_idx >= 0 && app_idx < g_app.n_apps) {
-                            run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
-                            menu_close(&g_bar);
-                        }
-                    } else {
-                        render_request();
+            } else if (popup_coords_safe(time) && g_bar.menu_open && !g_ctx.open &&
+                       on_menu_surface()) {
+                int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
+                if (midi == idx && midi >= 0 && midi < g_app.n_mid_pinned) {
+                    int app_idx = g_app.mid_pinned[midi];
+                    if (app_idx >= 0 && app_idx < g_app.n_apps) {
+                        run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                        menu_close(&g_bar);
                     }
                 } else {
                     render_request();
                 }
-                return;
+            } else {
+                render_request();
             }
-            if (g_pointer.bar_drag_idx >= 0) {
-                int was_moved = g_pointer.bar_drag_moved;
-                int idx = g_pointer.bar_drag_idx;
-                bar_drag_reset();
-                if (was_moved) {
-                    render_request();
-                    return;
-                }
-                if (on_bar_surface()) {
-                    int pidx = pinned_hit_test(g_pointer.x, g_pointer.y);
-                    if (pidx == idx && pidx >= 0 && pidx < g_app.n_pinned) {
-                        int app_idx = g_app.pinned[pidx];
-                        const struct app_entry *a = &g_app.apps[app_idx];
-                        int wins[MAX_WINDOWS_PER_GROUP];
-                        int count = windows_of_app(a, wins, MAX_WINDOWS_PER_GROUP);
-                        int preview_was_open =
-                            g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW;
-                        dismiss_for_app_focus();
-                        if (count > 1) {
-                            if (!preview_was_open)
-                                gpopup_open_pinned(pidx, g_box.pl[pidx].x, -1);
-                        } else if (count == 1) {
-                            zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
-                        } else {
-                            run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
-                        }
-                        return;
-                    }
-                }
+            return;
+        }
+        if (g_pointer.bar_drag_idx >= 0) {
+            int was_moved = g_pointer.bar_drag_moved;
+            int idx = g_pointer.bar_drag_idx;
+            bar_drag_reset();
+            if (was_moved) {
                 render_request();
                 return;
             }
+            if (on_bar_surface()) {
+                int pidx = pinned_hit_test(g_pointer.x, g_pointer.y);
+                if (pidx == idx && pidx >= 0 && pidx < g_app.n_pinned) {
+                    int app_idx = g_app.pinned[pidx];
+                    const struct app_entry *a = &g_app.apps[app_idx];
+                    int wins[MAX_WINDOWS_PER_GROUP];
+                    int count = windows_of_app(a, wins, MAX_WINDOWS_PER_GROUP);
+                    int preview_was_open =
+                        g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW;
+                    dismiss_for_app_focus();
+                    if (count > 1) {
+                        if (!preview_was_open)
+                            gpopup_open_pinned(pidx, g_box.pl[pidx].x, hover_none);
+                    } else if (count == 1) {
+                        zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[wins[0]].handle, g_wl.seat);
+                    } else {
+                        run_cmd(g_app.apps[app_idx].exec, g_app.apps[app_idx].terminal);
+                    }
+                    return;
+                }
+            }
+            render_request();
+            return;
         }
-        return;
     }
+}
 
-#ifdef JTLAB_DEBUG
-    if (trace_on())
-        fprintf(stderr,
-                "[trace] click b=%u x=%.0f y=%.0f on_bar=%d on_fly=%d "
-                "hp=%d ht=%d n_pl=%d n_grp=%d | G0=%.0f G1=%.0f\n",
-                button, g_pointer.x, g_pointer.y, on_bar_surface(),
-                on_flyout_surface(), g_pointer.hover_pinned_idx,
-                g_pointer.hover_taskbar_idx, g_box.n_pl,
-                g_box.n_taskbar_groups,
-                g_box.n_taskbar_groups > 0 ? g_box.taskbar_groups[0].x : -1.0,
-                g_box.n_taskbar_groups > 1 ? g_box.taskbar_groups[1].x : -1.0);
-#endif
-
+static int
+pointer_press_osk(uint32_t button, uint32_t time)
+{
     if (button == BTN_LEFT && popup_coords_safe(time) && g_osk.open &&
         on_osk_surface()) {
         int key = osk_hit_test(g_pointer.x, g_pointer.y);
         if (key >= 0)
             osk_press(key);
-        return;
+        return 1;
     }
+    return 0;
+}
 
+static int
+pointer_press_volpop(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_volpop.open && on_flyout_surface()) {
         if (button == BTN_LEFT && volpop_hit_test(g_pointer.x, g_pointer.y)) {
             int tab = volpop_tab_hit_test(g_pointer.x, g_pointer.y);
@@ -21257,7 +21321,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     volpop_recalc_layout();
                     flyout_update_size(&g_bar);
                 }
-                return;
+                return 1;
             }
             int row = volpop_dev_hit_test(g_pointer.x, g_pointer.y);
             if (row >= 0) {
@@ -21268,7 +21332,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                         audio_snapshot(&g_box.vol_snap);
                 }
                 render_request();
-                return;
+                return 1;
             }
             if (volpop_mute_hit_test(g_pointer.x, g_pointer.y)) {
                 struct audio_dev *d = NULL;
@@ -21283,33 +21347,43 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 if (g_box.audio_present)
                     audio_snapshot(&g_box.vol_snap);
                 render_request();
-                return;
+                return 1;
             } else if (volpop_slider_hit_test(g_pointer.x, g_pointer.y)) {
                 g_volpop.dragging = 1;
                 volpop_set_from_x(g_pointer.x);
-                return;
+                return 1;
             }
-            return;
+            return 1;
         }
         /* Missed the panel: the strip is full width, so this is a click in the
          * empty space beside it. Dismiss. */
         volpop_close();
     }
+    return 0;
+}
 
+static int
+pointer_press_wspop(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_wspop.open && on_flyout_surface()) {
         int row = wspop_hit_test(g_pointer.x, g_pointer.y);
         if (row >= 0) {
             workspace_switch_to(row);
             render_request();
-            return;
+            return 1;
         }
         if (g_pointer.x >= g_wspop.x && g_pointer.x < g_wspop.x + g_wspop.w &&
             g_pointer.y >= g_wspop.y && g_pointer.y < g_wspop.y + g_wspop.h) {
-            return;
+            return 1;
         }
         wspop_close();
     }
+    return 0;
+}
 
+static int
+pointer_press_tray_menu(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_tm.open && on_flyout_surface()) {
         int row = tray_menu_hit_test(g_pointer.x, g_pointer.y);
         if (row >= 0) {
@@ -21319,16 +21393,21 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 tray_menu_close();
             }
             render_request();
-            return;
+            return 1;
         }
         tray_menu_close();
     }
+    return 0;
+}
 
+static int
+pointer_press_group_popup(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_gpopup.open && on_flyout_surface()) {
         int cidx = group_popup_close_hit_test(g_pointer.x, g_pointer.y);
         if (cidx >= 0) {
             gpopup_close_window(cidx);
-            return;
+            return 1;
         }
         if (gpopup_scrollbar_hit_test(g_pointer.x, g_pointer.y)) {
             double track_x, track_y, track_w, thumb_w, thumb_x;
@@ -21341,7 +21420,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     gpopup_scrollbar_set_from_x(g_pointer.x, g_gpopup.scroll_drag_off);
                 }
             }
-            return;
+            return 1;
         }
         int idx = group_popup_hit_test(g_pointer.x, g_pointer.y);
         if (idx >= 0) {
@@ -21349,13 +21428,18 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             if (tl_idx >= 0 && tl_idx < g_n_toplevels)
                 zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[tl_idx].handle, g_wl.seat);
             gpopup_close();
-            return;
+            return 1;
         }
         if (group_popup_inside(g_pointer.x, g_pointer.y))
-            return;
+            return 1;
         gpopup_close();
     }
+    return 0;
+}
 
+static int
+pointer_press_ctx_window(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_cpop.open && on_flyout_surface()) {
         int row = cpop_hit_test(g_pointer.x, g_pointer.y);
         if (row >= 0) {
@@ -21369,32 +21453,34 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 run_cmd(g_app.apps[g_cpop.app_idx].exec, g_app.apps[g_cpop.app_idx].terminal);
             }
             cpop_close();
-            return;
+            return 1;
         }
         cpop_close();
     }
+    return 0;
+}
 
-    /* The wallpaper picker is drawn on top of the notification panel, so it
-     * gets first refusal on the click when both are open. A picker that is
-     * already fading out no longer takes input. */
+static int
+pointer_press_wallpaper(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_wlp.open && !g_wlp.closing &&
         on_flyout_surface()) {
         if (button == BTN_LEFT && wlp_toggle_hit_test(g_pointer.x, g_pointer.y)) {
             wlp_toggle_power();
-            return;
+            return 1;
         }
         int idx = wlp_hit_test(g_pointer.x, g_pointer.y);
         if (idx >= 0 && button == BTN_LEFT) {
             wlp_set_wallpaper_user(g_wlp.entries[idx].path);
             render_request();
-            return;
+            return 1;
         }
         if (idx >= 0)
-            return;
+            return 1;
         double body_h = g_wlp.h;
         if (g_pointer.x >= g_wlp.x && g_pointer.x < g_wlp.x + g_wlp.w &&
             g_pointer.y >= g_wlp.y && g_pointer.y < g_wlp.y + body_h)
-            return;
+            return 1;
         /* Keep the picker up while the notification panel underneath handles
          * the click -- its Wallpaper action toggles the picker back off. Only
          * a click outside both panels dismisses it. */
@@ -21403,19 +21489,24 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             osk_resume();
         }
     }
+    return 0;
+}
 
+static int
+pointer_press_notifications(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_npop.open && !g_npop.closing &&
         on_flyout_surface()) {
         if (button == BTN_LEFT) {
             if (notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y)) {
                 blue_toggle();
                 render_request();
-                return;
+                return 1;
             }
             if (blue_slider_hit_test(g_pointer.x, g_pointer.y)) {
                 g_nl.dragging = 1;
                 blue_set_from_x(g_pointer.x);
-                return;
+                return 1;
             }
             int radio = notifpop_radio_hit_test(g_pointer.x, g_pointer.y);
             if (radio >= 0) {
@@ -21426,12 +21517,12 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 else if (radio == RADIO_AIRPLANE)
                     radio_airplane_toggle();
                 render_request();
-                return;
+                return 1;
             }
             int act = notifpop_action_hit_test(g_pointer.x, g_pointer.y);
             if (act >= 0) {
                 notifpop_action_activate(act);
-                return;
+                return 1;
             }
             int ctrl = notifpop_nowplay_ctrl_hit_test(g_pointer.x, g_pointer.y);
             if (ctrl >= 0) {
@@ -21439,11 +21530,11 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     "Previous", "PlayPause", "Next",
                 };
                 mpris_control(mpris_methods[ctrl]);
-                return;
+                return 1;
             }
             if (notifpop_clear_hit_test(g_pointer.x, g_pointer.y)) {
                 notif_clear_all();
-                return;
+                return 1;
             }
         }
         if (button == BTN_RIGHT) {
@@ -21457,7 +21548,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 int bluetooth = radio == RADIO_BLUETOOTH;
                 notifpop_close_now();
                 launch_or_focus_jtnetworks_tab(bluetooth);
-                return;
+                return 1;
             }
         }
         int row = notifpop_row_hit_test(g_pointer.x, g_pointer.y);
@@ -21465,7 +21556,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             if (button == BTN_LEFT &&
                 notifpop_trash_hit_test(g_pointer.x, g_pointer.y)) {
                 notif_remove_idx(g_n_notifs - 1 - row, 2);
-                return;
+                return 1;
             }
             if (button == BTN_LEFT) {
                 int idx = g_n_notifs - 1 - row;
@@ -21474,15 +21565,20 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 } else if (notif_activate(idx)) {
                     notifpop_close();
                 }
-                return;
+                return 1;
             }
-            return;
+            return 1;
         }
         if (notifpop_hit_test(g_pointer.x, g_pointer.y))
-            return;
+            return 1;
         notifpop_close();
     }
+    return 0;
+}
 
+static int
+pointer_press_menu_ctx(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_ctx.open && on_menu_surface()) {
         int idx = ctx_hit_test(g_pointer.x, g_pointer.y);
         if (idx >= 0) {
@@ -21496,12 +21592,17 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 dismiss_for_app_focus();
                 run_cmd(g_app.apps[g_ctx.target_app].exec, g_app.apps[g_ctx.target_app].terminal);
             }
-            return;
+            return 1;
         }
         ctx_close();
         render_request();
     }
+    return 0;
+}
 
+static int
+pointer_press_menu(uint32_t button, uint32_t time)
+{
     if (popup_coords_safe(time) && g_bar.menu_open && on_menu_surface()) {
         if (button == BTN_RIGHT) {
             int idx = menu_hit_test(g_pointer.x, g_pointer.y);
@@ -21512,14 +21613,14 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             }
             /* Ignore right-clicks on blank/menu-panel areas (including pinned-panel tiles)
              * so the menu stays open. */
-            return;
+            return 1;
         } else if (button == BTN_LEFT) {
             int prow = menu_power_hit_test(g_pointer.x, g_pointer.y);
             if (prow == POWER_SETTINGS_IDX) {
                 static int64_t launched_at_ms;
                 launch_or_focus_app("jtsettings", SETTINGS_CMD, &launched_at_ms);
                 menu_close(&g_bar);
-                return;
+                return 1;
             }
             if (prow == POWER_LOCK_IDX) {
                 static int64_t lock_launched_at_ms;
@@ -21532,7 +21633,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     theme_run_app(LOCK_CMD);
                     lock_launched_at_ms = now_ms();
                 }
-                return;
+                return 1;
             }
             if (prow >= 0) {
                 static const char *power_cmds_systemd[POWER_ACTION_COUNT] = {
@@ -21551,7 +21652,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                     ? power_cmds_systemd : power_cmds_elogind;
                 run_cmd(power_cmds[prow], 0);
                 menu_close(&g_bar);
-                return;
+                return 1;
             }
             int midi = midpinned_hit_test(g_pointer.x, g_pointer.y);
             if (midi >= 0 && midi < g_app.n_mid_pinned) {
@@ -21562,24 +21663,34 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 g_pointer.mid_drag_start_y = g_pointer.y;
                 g_pointer.hover_mid_pinned_idx = midi;
                 render_request();
-                return;
+                return 1;
             }
             int idx = menu_hit_test(g_pointer.x, g_pointer.y);
             if (idx >= 0 && idx < g_app.n_apps) {
                 dismiss_for_app_focus();
                 run_cmd(g_app.apps[idx].exec, g_app.apps[idx].terminal);
-                return;
+                return 1;
             }
             /* Clicked blank/menu background (or non-interactive area): keep menu open. */
-            return;
+            return 1;
         }
     }
+    return 0;
+}
 
+static int
+pointer_press_bar_pill(uint32_t button, uint32_t time)
+{
     if (button == BTN_LEFT && on_bar_surface() && pill_hit_test(g_pointer.x, g_pointer.y)) {
         menu_toggle_ctl();
-        return;
+        return 1;
     }
+    return 0;
+}
 
+static int
+pointer_press_bar_pinned(uint32_t button, uint32_t time)
+{
     if (button == BTN_LEFT && on_bar_surface()) {
         int idx = pinned_hit_test(g_pointer.x, g_pointer.y);
         if (idx >= 0) {
@@ -21589,7 +21700,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             g_pointer.bar_drag_start_y = g_pointer.y;
             g_pointer.hover_pinned_idx = idx;
             render_request();
-            return;
+            return 1;
         }
     }
 
@@ -21605,10 +21716,15 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 cpop_open(app_idx, count == 1 ? wins[0] : -1,
                           g_box.pl[idx].x + g_box.pl[idx].w / 2.0);
             }
-            return;
+            return 1;
         }
     }
+    return 0;
+}
 
+static int
+pointer_press_bar_toplevel(uint32_t button, uint32_t time)
+{
     if (on_bar_surface()) {
         int gidx = toplevel_hit_test(g_pointer.x, g_pointer.y);
         if (gidx >= 0) {
@@ -21628,13 +21744,18 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                 if (g->n_windows == 1) {
                     zwlr_foreign_toplevel_handle_v1_activate(g_toplevels[g->windows[0]].handle, g_wl.seat);
                 } else if (!preview_was_open) {
-                    gpopup_open(gidx, g->x, -1);
+                    gpopup_open(gidx, g->x, hover_none);
                 }
             }
-            return;
+            return 1;
         }
     }
+    return 0;
+}
 
+static int
+pointer_press_bar_icons(uint32_t button, uint32_t time)
+{
     if (button == BTN_LEFT && on_bar_surface() &&
         workspace_icon_hit_test(g_pointer.x, g_pointer.y)) {
         if (g_wspop.open) {
@@ -21644,28 +21765,28 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             wspop_open();
         }
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
         tiling_icon_hit_test(g_pointer.x, g_pointer.y)) {
         jthub_toggle();
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
         osk_icon_hit_test(g_pointer.x, g_pointer.y)) {
         osk_toggle();
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
         show_desktop_hit_test(g_pointer.x, g_pointer.y)) {
         theme_send_line("jtlabwc", "show-desktop\n");
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && g_box.audio_present && on_bar_surface() &&
@@ -21680,7 +21801,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             volpop_open();
         }
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
@@ -21692,7 +21813,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             notifpop_open();
         }
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
@@ -21704,7 +21825,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             calpop_open();
         }
         render_request();
-        return;
+        return 1;
     }
 
     if (button == BTN_LEFT && on_bar_surface() &&
@@ -21716,9 +21837,14 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
         close_all_popups();
         launch_or_focus_app("jtnetworks", NETWORKS_CMD, &launched_at_ms);
         render_request();
-        return;
+        return 1;
     }
+    return 0;
+}
 
+static int
+pointer_press_bar_tray(uint32_t button, uint32_t time)
+{
     if (on_bar_surface()) {
         int tidx = tray_hit_test(g_pointer.x, g_pointer.y);
         if (tidx >= 0) {
@@ -21739,24 +21865,95 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
                                (int)g_pointer.x, (int)g_pointer.y);
             }
             render_request();
-            return;
+            return 1;
         }
     }
+    return 0;
+}
 
+static int
+pointer_press_calendar(uint32_t button, uint32_t time)
+{
     if (button == BTN_LEFT && popup_coords_safe(time) && g_calpop.open &&
         on_flyout_surface()) {
         if (calprev_hit_test(g_pointer.x, g_pointer.y)) {
             calpop_step(-1);
-            return;
+            return 1;
         }
         if (calnext_hit_test(g_pointer.x, g_pointer.y)) {
             calpop_step(1);
-            return;
+            return 1;
         }
         if (in_rect(g_pointer.x, g_pointer.y, g_calpop.x, g_calpop.y,
                     g_calpop.w, g_calpop.h))
-            return;
+            return 1;
     }
+    return 0;
+}
+
+static void
+pointer_handle_button(void *data, struct wl_pointer *pointer,
+                      uint32_t serial, uint32_t time, uint32_t button,
+                      uint32_t state)
+{
+    (void)data; (void)pointer; (void)time;
+    g_pointer.last_serial = serial;
+    content_epoch_bump();
+
+    if (shot_handle_button(button, state)) return;
+
+    if (state != WL_POINTER_BUTTON_STATE_PRESSED) {
+        pointer_button_release(button, time);
+        return;
+    }
+
+#ifdef JTLAB_DEBUG
+    if (trace_on())
+        fprintf(stderr,
+                "[trace] click b=%u x=%.0f y=%.0f on_bar=%d on_fly=%d "
+                "hp=%d ht=%d n_pl=%d n_grp=%d | G0=%.0f G1=%.0f\n",
+                button, g_pointer.x, g_pointer.y, on_bar_surface(),
+                on_flyout_surface(), g_pointer.hover_pinned_idx,
+                g_pointer.hover_taskbar_idx, g_box.n_pl,
+                g_box.n_taskbar_groups,
+                g_box.n_taskbar_groups > 0 ? g_box.taskbar_groups[0].x : -1.0,
+                g_box.n_taskbar_groups > 1 ? g_box.taskbar_groups[1].x : -1.0);
+#endif
+
+    if (pointer_press_osk(button, time)) return;
+
+    if (pointer_press_volpop(button, time)) return;
+
+    if (pointer_press_wspop(button, time)) return;
+
+    if (pointer_press_tray_menu(button, time)) return;
+
+    if (pointer_press_group_popup(button, time)) return;
+
+    if (pointer_press_ctx_window(button, time)) return;
+
+    /* The wallpaper picker is drawn on top of the notification panel, so it
+     * gets first refusal on the click when both are open. A picker that is
+     * already fading out no longer takes input. */
+    if (pointer_press_wallpaper(button, time)) return;
+
+    if (pointer_press_notifications(button, time)) return;
+
+    if (pointer_press_menu_ctx(button, time)) return;
+
+    if (pointer_press_menu(button, time)) return;
+
+    if (pointer_press_bar_pill(button, time)) return;
+
+    if (pointer_press_bar_pinned(button, time)) return;
+
+    if (pointer_press_bar_toplevel(button, time)) return;
+
+    if (pointer_press_bar_icons(button, time)) return;
+
+    if (pointer_press_bar_tray(button, time)) return;
+
+    if (pointer_press_calendar(button, time)) return;
 
     if (on_bar_surface() || on_flyout_surface()) {
         close_all_and_render();
@@ -21858,10 +22055,10 @@ dnd_activate_target(void)
             if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW) {
                 /* Already previewing: keep it open, as for taskbar groups. */
             } else {
-                /* Open with hover ownership (bar_app_tip encoding: pinned
-                 * index below 10000): the popup stays soft during the drag
-                 * and the hover-close path dismisses it afterwards. */
-                gpopup_open_pinned(p, g_box.pl[p].x, p);
+                /* Open with hover ownership: the popup stays soft during
+                 * the drag and the hover-close path dismisses it
+                 * afterwards. */
+                gpopup_open_pinned(p, g_box.pl[p].x, hover_make(HOVER_PINNED, p));
             }
         }
         return;
@@ -21883,10 +22080,10 @@ dnd_activate_target(void)
                  * reopen it half a second later, flickering under the
                  * drag pointer. */
             } else {
-                /* Hover ownership (10000 + group index, see
-                 * bar_app_tip_fire): soft popup during the drag, dismissed
-                 * by the hover-close path once the pointer leaves. */
-                gpopup_open(gidx, g->x, 10000 + gidx);
+                /* Hover ownership (see bar_app_tip_fire): soft popup during
+                 * the drag, dismissed by the hover-close path once the
+                 * pointer leaves. */
+                gpopup_open(gidx, g->x, hover_make(HOVER_GROUP, gidx));
             }
         }
         return;
@@ -21912,9 +22109,9 @@ dnd_activate_target(void)
  * tooltip, show the grouped-window preview popup -- for a single window too.
  * Returns nonzero when it took over, leaving the tooltip hidden. */
 static int
-bar_app_tip_fire(int target)
+bar_app_tip_fire(struct hover_target target)
 {
-    if (target < 0) return 0;
+    if (target.kind == HOVER_NONE) return 0;
     /* Don't replace something the user has open, and don't fight a drag. */
     if (g_bar.menu_open || g_ctx.open || g_dnd.active ||
         g_pointer.bar_drag_idx >= 0 || g_pointer.mid_drag_idx >= 0)
@@ -21925,7 +22122,7 @@ bar_app_tip_fire(int target)
     if (g_gpopup.open) {
         /* Already previewing this target from hover: keep it, don't refill
          * (a refill would restart the card animation every delay period). */
-        if (g_gpopup.hover_opened && g_gpopup.hover_src == target)
+        if (g_gpopup.hover_opened && hover_target_eq(g_gpopup.hover_src, target))
             return 1;
         /* A clicked-open popup, or the all-windows preview in its keyboard
          * selection mode, owns the strip. */
@@ -21933,8 +22130,8 @@ bar_app_tip_fire(int target)
             return 0;
     }
 
-    if (target < 10000) {
-        int p = target;
+    if (target.kind == HOVER_PINNED) {
+        int p = target.index;
         if (p < 0 || p >= g_app.n_pinned || p >= g_box.n_pl) return 0;
         int app_idx = g_app.pinned[p];
         if (app_idx < 0 || app_idx >= g_app.n_apps) return 0;
@@ -21944,12 +22141,14 @@ bar_app_tip_fire(int target)
         /* Not running: the app-name tooltip is still the useful hint. */
         if (count < 1) return 0;
         gpopup_open_pinned(p, g_box.pl[p].x, target);
-    } else {
-        int gi = target - 10000;
+    } else if (target.kind == HOVER_GROUP) {
+        int gi = target.index;
         if (gi < 0 || gi >= g_box.n_taskbar_groups) return 0;
         struct taskbar_group *g = &g_box.taskbar_groups[gi];
         if (g->n_windows < 1) return 0;
         gpopup_open(gi, g->x, target);
+    } else {
+        return 0;
     }
     /* gpopup_open*() claimed hover ownership before creating the surface, so
      * the strip skipped the xdg_popup grab (keyboard stays with the app). */
