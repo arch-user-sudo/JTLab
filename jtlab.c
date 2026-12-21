@@ -1808,7 +1808,7 @@ node_event_param(void *data, int seq, uint32_t id, uint32_t index,
     int muted = -1;
 
     uint32_t off = 0;
-    while (off + 8 <= body_size) {
+    while (off + sizeof(struct spa_pod_prop) <= body_size) {
         /* spa pods are 8-byte aligned; the intermediate void pointer keeps
          * -Wcast-align from treating this known-aligned cast as a bug. */
         const void *raw = body + off;
@@ -1878,7 +1878,7 @@ device_event_param(void *data, int seq, uint32_t id, uint32_t index,
     int r_available = -1;
 
     uint32_t off = 0;
-    while (off + 8 <= body_size) {
+    while (off + sizeof(struct spa_pod_prop) <= body_size) {
         const void *raw = body + off;
         const struct spa_pod_prop *prop = raw;
         uint32_t prop_size = SPA_POD_PROP_SIZE(prop);
@@ -2945,6 +2945,60 @@ icon_theme_lookup(const char *base, int target, char (*roots)[512], int n_roots)
     return NULL;
 }
 
+/* File index for the fallback search below: it probes thousands of candidate
+ * paths per icon and almost all of them miss, so each tree is listed once and
+ * a miss becomes a hash lookup instead of a failed open. The index only
+ * answers "does this path exist" -- the search order and the loads themselves
+ * are untouched, so the icon chosen for a name cannot change. */
+static GHashTable *g_icon_files;    /* full path -> (gpointer)1 */
+static GHashTable *g_icon_indexed;  /* tree dir already walked */
+
+static void
+icon_index_tree(const char *tree)
+{
+    if (!g_icon_indexed)
+        g_icon_indexed = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    if (g_hash_table_contains(g_icon_indexed, tree)) return;
+    g_hash_table_add(g_icon_indexed, g_strdup(tree));
+    if (!g_icon_files)
+        g_icon_files = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                             g_free, NULL);
+
+    GQueue pending = G_QUEUE_INIT;
+    g_queue_push_tail(&pending, g_strdup(tree));
+    while (!g_queue_is_empty(&pending)) {
+        char *cur = g_queue_pop_head(&pending);
+        DIR *d = opendir(cur);
+        if (!d) {
+            g_free(cur);
+            continue;
+        }
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            char *path = g_build_filename(cur, de->d_name, NULL);
+            int is_dir = de->d_type == DT_DIR;
+            if (de->d_type == DT_UNKNOWN)
+                is_dir = g_file_test(path, G_FILE_TEST_IS_DIR);
+            if (is_dir)
+                g_queue_push_tail(&pending, path);
+            else
+                g_hash_table_add(g_icon_files, path);
+        }
+        closedir(d);
+        g_free(cur);
+    }
+}
+
+/* The path is a candidate inside `tree`; index the tree on first probe. */
+static int
+icon_index_has(const char *tree, const char *path)
+{
+    icon_index_tree(tree);
+    return g_hash_table_contains(g_icon_files, path);
+}
+
 static cairo_surface_t *
 icon_load(const char *icon_name)
 {
@@ -3035,30 +3089,35 @@ icon_load(const char *icon_name)
                     char path[1024];
                     snprintf(path, sizeof(path), "%.480s/%.12s/%.20s/%.200s.png",
                              dir, sizes[s], contexts[c], base);
-                    cairo_surface_t *sf = png_load(path, 64);
+                    cairo_surface_t *sf = icon_index_has(dir, path)
+                        ? png_load(path, 64) : NULL;
                     if (sf) return sf;
                     snprintf(path, sizeof(path), "%.480s/%.20s/%.12s/%.200s.png",
                              dir, contexts[c], sizes[s], base);
-                    sf = png_load(path, 64);
+                    sf = icon_index_has(dir, path) ? png_load(path, 64) : NULL;
                     if (sf) return sf;
                 }
                 {
                     char path[1024];
                     snprintf(path, sizeof(path), "%.480s/scalable/%.20s/%.200s.svg",
                              dir, contexts[c], base);
-                    cairo_surface_t *sf = icon_load_svg(path, 64);
+                    cairo_surface_t *sf = icon_index_has(dir, path)
+                        ? icon_load_svg(path, 64) : NULL;
                     if (sf) return sf;
                     snprintf(path, sizeof(path), "%.480s/%.20s/scalable/%.200s.svg",
                              dir, contexts[c], base);
-                    sf = icon_load_svg(path, 64);
+                    sf = icon_index_has(dir, path) ? icon_load_svg(path, 64) : NULL;
                     if (sf) return sf;
                 }
             }
         }
+        char pdir[600];
+        snprintf(pdir, sizeof(pdir), "%.500s/pixmaps", roots[r]);
         for (int ext = 0; ext < 2; ext++) {
             char path[1024];
             snprintf(path, sizeof(path), "%.500s/pixmaps/%s%s", roots[r],
                      base, ext == 0 ? ".png" : ".svg");
+            if (!icon_index_has(pdir, path)) continue;
             if (ext == 0) {
                 cairo_surface_t *sf = png_load(path, 64);
                 if (sf) return sf;
@@ -3073,7 +3132,8 @@ icon_load(const char *icon_name)
         char path[512];
         snprintf(path, sizeof(path), "/usr/share/pixmaps/%s%s", base,
                  ext == 0 ? ".png" : "");
-        cairo_surface_t *sf = png_load(path, 64);
+        cairo_surface_t *sf = icon_index_has("/usr/share/pixmaps", path)
+            ? png_load(path, 64) : NULL;
         if (sf) return sf;
     }
 
@@ -3960,21 +4020,32 @@ transition_run(struct transition *t)
     transition_start(t);
 }
 
+/* Common arming of every begin: from/to place the ease, `closing` decides
+ * whether completion runs the done hook (and frees the snapshot), and the
+ * rest clears whatever a previous ease left behind. */
+static void
+transition_begin_common(struct transition *t, _Atomic int *flag,
+                        void (*done)(void), int closing,
+                        double from, double to)
+{
+    t->flag = flag;
+    t->done = done;
+    t->closing = closing;
+    t->pending_open = 0;
+    t->horizontal = 0;
+    t->active = 1;
+    t->y = from;
+    t->y_target = to;
+    transition_run(t);
+}
+
 static void
 transition_begin_open(struct transition *t, double dist, _Atomic int *flag)
 {
     transition_stop(t);
     t->open_snap = 0;
     t->snap_blocked = 0;
-    t->flag = flag;
-    t->done = NULL;
-    t->closing = 0;
-    t->pending_open = 0;
-    t->horizontal = 0;
-    t->active = 1;
-    t->y = dist;
-    t->y_target = 0.0;
-    transition_run(t);
+    transition_begin_common(t, flag, NULL, 0, dist, 0.0);
 }
 
 /* Ease live content back out without a snapshot. Used by a popup that owns
@@ -3989,15 +4060,7 @@ transition_begin_hide(struct transition *t, double dist, _Atomic int *flag,
     t->open_snap = 0;
     t->snap_blocked = 0;
     t->snapshot = NULL;
-    t->flag = flag;
-    t->done = done;
-    t->closing = 1;
-    t->pending_open = 0;
-    t->horizontal = 0;
-    t->active = 1;
-    t->y = 0.0;
-    t->y_target = dist;
-    transition_run(t);
+    transition_begin_common(t, flag, done, 1, 0.0, dist);
 }
 
 /* Capture the live surface and ease it out. Returns 1 when a transition was
@@ -4023,15 +4086,7 @@ transition_begin_close(struct transition *t, cairo_surface_t *live,
     t->live_src_y = src_y;
     t->snapshot_pending = 1;
     t->snap_scale = scale ? scale : 1;
-    t->flag = flag;
-    t->done = done;
-    t->closing = 1;
-    t->pending_open = 0;
-    t->horizontal = 0;
-    t->active = 1;
-    t->y = 0.0;
-    t->y_target = dist;
-    transition_run(t);
+    transition_begin_common(t, flag, done, 1, 0.0, dist);
     return 1;
 }
 
@@ -5511,6 +5566,29 @@ mkdir_p_parents(const char *path)
     }
 }
 
+/* Atomic file replace for caches: the caller opens path.tmp through
+ * write_atomic_begin() and writes the whole file; only a complete, flushed
+ * file is renamed into place, so a crash mid-write never leaves a torn cache
+ * behind. write_atomic_end() drops the tmp file on any failure and reports
+ * whether the rename landed. */
+static FILE *
+write_atomic_begin(const char *path, char *tmp, size_t tmpsz)
+{
+    snprintf(tmp, tmpsz, "%s.tmp", path);
+    return fopen(tmp, "w");
+}
+
+static int
+write_atomic_end(const char *path, const char *tmp, FILE *f)
+{
+    if (!f) return 0;
+    if (fclose(f) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return 0;
+    }
+    return 1;
+}
+
 static char *
 mid_pinned_config_path(void)
 {
@@ -5528,18 +5606,13 @@ mid_pinned_save(void)
     mkdir_p_parents(path);
 
     char tmp[640];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = write_atomic_begin(path, tmp, sizeof(tmp));
     if (!f) return;
     for (int i = 0; i < g_app.n_mid_pinned; i++) {
         const char *id = g_app.apps[g_app.mid_pinned[i]].desktop_id;
         fprintf(f, "%s\n", id ? id : g_app.apps[g_app.mid_pinned[i]].exec);
     }
-    if (fclose(f) != 0) {
-        unlink(tmp);
-        return;
-    }
-    rename(tmp, path);
+    write_atomic_end(path, tmp, f);
 }
 
 static void
@@ -11061,16 +11134,10 @@ static void
 wlp_accent_cache_write(const char *path, unsigned accent)
 {
     char tmp[768];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = write_atomic_begin(path, tmp, sizeof(tmp));
     if (!f) return;
     fprintf(f, "%08x\n", accent & 0xffffff);
-    if (fclose(f) != 0) {
-        unlink(tmp);
-        return;
-    }
-    if (rename(tmp, path) != 0)
-        unlink(tmp);
+    write_atomic_end(path, tmp, f);
 }
 
 /* The loader's work list: entry indices that had neither a resident
@@ -11589,7 +11656,6 @@ bg_cache_save(struct output_entry *o, const char *src)
     char path[768], tmp[800];
     wlp_rendered_cache_path(src, o->bg_width, o->bg_height, scale,
                             path, sizeof(path));
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
     cairo_surface_flush(o->bg_cairo);
     unsigned char *data = cairo_image_surface_get_data(o->bg_cairo);
@@ -11597,8 +11663,8 @@ bg_cache_save(struct output_entry *o, const char *src)
     int phys_w = o->bg_width * scale, phys_h = o->bg_height * scale;
     if (!data || stride <= 0 || phys_w <= 0 || phys_h <= 0) return;
 
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return;
+    FILE *f = write_atomic_begin(path, tmp, sizeof(tmp));
+    if (!f) return;
     struct bg_cache_header hdr = {
         .magic    = BG_CACHE_MAGIC,
         .width    = (uint32_t)phys_w,
@@ -11607,26 +11673,21 @@ bg_cache_save(struct output_entry *o, const char *src)
         .scale    = (uint32_t)scale,
         .reserved = 0,
     };
-    int ok = write(fd, &hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr);
-    if (ok) {
-        size_t total = (size_t)stride * (size_t)phys_h, done = 0;
-        while (done < total) {
-            ssize_t w = write(fd, data + done, total - done);
-            if (w <= 0) { ok = 0; break; }
-            done += (size_t)w;
-        }
+    size_t total = (size_t)stride * (size_t)phys_h;
+    int ok = fwrite(&hdr, sizeof(hdr), 1, f) == 1 &&
+             fwrite(data, 1, total, f) == total;
+    if (!ok) {
+        fclose(f);
+        unlink(tmp);
+        return;
     }
-    if (close(fd) != 0)
-        ok = 0;
-    if (ok && rename(tmp, path) == 0) {
+    if (write_atomic_end(path, tmp, f)) {
         /* Remove the PNG an older build left under the same key. */
         char png[800];
         snprintf(png, sizeof(png), "%.*s.png",
                  (int)(strlen(path) - strlen(".raw")), path);
         unlink(png);
-        return;
     }
-    unlink(tmp);
 }
 
 /* (Re)build the shm pool and cairo context for the geometry the compositor
@@ -14404,15 +14465,10 @@ wx_loc_save(void)
     char path[512];
     wx_cache_path(path, sizeof(path));
     char tmp[640];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
-    FILE *f = fopen(tmp, "w");
+    FILE *f = write_atomic_begin(path, tmp, sizeof(tmp));
     if (!f) return;
     fprintf(f, "%s %.6f %.6f\n", g_profile.city, g_wx.lat, g_wx.lon);
-    if (fclose(f) != 0) {
-        unlink(tmp);
-        return;
-    }
-    rename(tmp, path);
+    write_atomic_end(path, tmp, f);
 }
 
 static int
@@ -14463,9 +14519,8 @@ wx_cache_save(void)
         snprintf(dir, sizeof(dir), "%s/.cache/jtlab", home ? home : "/tmp");
     mkdir(dir, 0700);
     snprintf(path, sizeof(path), "%s/weather.json", dir);
-    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
 
-    FILE *f = fopen(tmp, "w");
+    FILE *f = write_atomic_begin(path, tmp, sizeof(tmp));
     if (!f) return;
     fprintf(f, "{\"place\":\"%s\",\"temp\":%.1f,\"cond\":\"%s\","
                "\"humidity\":%d,\"wind\":%d,\"fetched\":%ld,\"days\":[",
@@ -14479,11 +14534,7 @@ wx_cache_save(void)
                 d->tmax, d->tmin, d->rain);
     }
     fprintf(f, "]}\n");
-    if (fclose(f) != 0) {
-        unlink(tmp);
-        return;
-    }
-    rename(tmp, path);
+    write_atomic_end(path, tmp, f);
 }
 
 static int
