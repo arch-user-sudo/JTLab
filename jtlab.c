@@ -150,7 +150,6 @@ struct pointer_state {
     int hover_tray;
     int hover_ws;
     int hover_tiling;
-    int hover_wx;
     int hover_osk;
     int hover_show_desktop;
     int mid_drag_idx;
@@ -17663,15 +17662,9 @@ bar_draw(struct bar *b)
     cairo_fill(cr);
 
     if (wx_visible()) {
-        double ww = wx_width();
         double wx = wx_x();
         double isz = WEATHER_ICON;
         double iy = bar_y + (bar_h - isz) / 2.0;
-
-        if (g_pointer.hover_wx) {
-            draw_hover_row(cr, wx, bar_y + 2, ww, bar_h - 4,
-                           (bar_h - 4) / 2.0, MENU_HOVER_A);
-        }
 
         draw_wx_icon(cr, wx + WEATHER_PAD_X, iy, isz, g_wx.cond);
 
@@ -20051,13 +20044,6 @@ audio_hit_test(double px, double py)
 }
 
 static int
-wx_hit_test(double px, double py)
-{
-    if (!wx_visible()) return 0;
-    return bar_icon_hit_test(px, py, wx_x(), wx_width(), WEATHER_ICON);
-}
-
-static int
 bar_item_hit_test(double px, double py, const struct bar_item *items, int n, double icon)
 {
     for (int i = 0; i < n; i++) {
@@ -20870,7 +20856,6 @@ bar_hover_refresh(int on_bar, int on_fly)
         { &g_pointer.hover_tray, -1, tray_hit_test },
         { &g_pointer.hover_ws, 0, workspace_icon_hit_test },
         { &g_pointer.hover_tiling, 0, tiling_icon_hit_test },
-        { &g_pointer.hover_wx, 0, wx_hit_test },
         { &g_pointer.hover_osk, 0, osk_icon_hit_test },
         { &g_pointer.hover_show_desktop, 0, show_desktop_hit_test },
     };
@@ -21664,13 +21649,7 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
 
     if (button == BTN_LEFT && on_bar_surface() &&
         tiling_icon_hit_test(g_pointer.x, g_pointer.y)) {
-        if (g_gpopup.open && g_gpopup.mode == GPOPUP_PREVIEW &&
-            g_gpopup.focus_on_leave_idx >= 0) {
-            gpopup_close();
-        } else {
-            close_all_popups();
-            gpopup_open_jk_preview();
-        }
+        jthub_toggle();
         render_request();
         return;
     }
@@ -21724,13 +21703,6 @@ pointer_handle_button(void *data, struct wl_pointer *pointer,
             close_all_popups();
             calpop_open();
         }
-        render_request();
-        return;
-    }
-
-    if (button == BTN_LEFT && on_bar_surface() && wx_visible() &&
-        wx_hit_test(g_pointer.x, g_pointer.y)) {
-        jthub_toggle();
         render_request();
         return;
     }
