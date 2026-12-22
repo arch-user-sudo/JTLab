@@ -2738,8 +2738,8 @@ struct icon_theme_dir {
 };
 
 static struct icon_theme_dir *
-icon_theme_parse(const char *theme_dir, char (*inherits)[64], int *n_inherits,
-                 int *n_out)
+icon_theme_parse_raw(const char *theme_dir, char (*inherits)[64],
+                     int *n_inherits, int *n_out)
 {
     char path[1024];
     snprintf(path, sizeof(path), "%s/index.theme", theme_dir);
@@ -2845,6 +2845,69 @@ icon_theme_parse(const char *theme_dir, char (*inherits)[64], int *n_inherits,
     return dirs;
 }
 
+/* index.theme is parsed once per theme directory and cached: the theme tree
+ * does not change while the bar runs, and every icon load used to re-read and
+ * re-parse the same handful of files. Callers get their own copy of the dir
+ * array (and still free it), exactly like the uncached parser returned. */
+#define ICON_THEME_CACHE_MAX 32
+struct icon_theme_cache_entry {
+    char *dir;
+    struct icon_theme_dir *dirs;
+    int n_dirs;
+    int n_inherits;
+    char inherits[4][64];
+};
+static struct icon_theme_cache_entry g_theme_cache[ICON_THEME_CACHE_MAX];
+static int g_theme_cache_n;
+
+static struct icon_theme_dir *
+icon_theme_parse(const char *theme_dir, char (*inherits)[64], int *n_inherits,
+                 int *n_out)
+{
+    for (int i = 0; i < g_theme_cache_n; i++) {
+        struct icon_theme_cache_entry *e = &g_theme_cache[i];
+        if (strcmp(e->dir, theme_dir) != 0) continue;
+        *n_inherits = e->n_inherits;
+        *n_out = e->n_dirs;
+        for (int k = 0; k < e->n_inherits; k++)
+            snprintf(inherits[k], 64, "%s", e->inherits[k]);
+        if (e->n_dirs == 0) return NULL;
+        struct icon_theme_dir *copy =
+            malloc((size_t)e->n_dirs * sizeof(*copy));
+        if (!copy) return NULL;
+        memcpy(copy, e->dirs, (size_t)e->n_dirs * sizeof(*copy));
+        return copy;
+    }
+
+    struct icon_theme_dir *dirs =
+        icon_theme_parse_raw(theme_dir, inherits, n_inherits, n_out);
+
+    if (g_theme_cache_n < ICON_THEME_CACHE_MAX) {
+        char *dup = strdup(theme_dir);
+        struct icon_theme_dir *cpy = NULL;
+        if (*n_out > 0 && dirs) {
+            cpy = malloc((size_t)*n_out * sizeof(*cpy));
+            if (cpy) memcpy(cpy, dirs, (size_t)*n_out * sizeof(*cpy));
+        }
+        if (dup && (*n_out == 0 || cpy)) {
+            struct icon_theme_cache_entry *e =
+                &g_theme_cache[g_theme_cache_n++];
+            e->dir = dup;
+            e->dirs = cpy;
+            e->n_dirs = *n_out;
+            e->n_inherits = *n_inherits;
+            for (int k = 0; k < *n_inherits; k++)
+                memcpy(e->inherits[k], inherits[k], 64);
+        } else {
+            free(dup);
+            free(cpy);
+        }
+    }
+    return dirs;
+}
+
+static int icon_index_has(const char *tree, const char *path);
+
 static cairo_surface_t *
 icon_theme_search(const char *theme_dir, const struct icon_theme_dir *dirs,
                   int n, const char *base, int target)
@@ -2886,9 +2949,23 @@ icon_theme_search(const char *theme_dir, const struct icon_theme_dir *dirs,
                 /* Prefer SVG: it renders crisply at any size (panel pins are 44px). */
                 for (int e = 0; e < 2; e++) {
                     int try_svg = (e == 0);
-                    snprintf(path, sizeof(path), "%.400s/%.40s/%.40s/%.200s.%s",
-                             theme_dir, ctx_alt[v][0], ctx_alt[v][1], base,
-                             try_svg ? "svg" : "png");
+                    /* No empty path component: the index stores canonical
+                     * paths without the "//" that open() silently accepts. */
+                    if (ctx_alt[v][1][0])
+                        snprintf(path, sizeof(path),
+                                 "%.400s/%.40s/%.40s/%.200s.%s",
+                                 theme_dir, ctx_alt[v][0], ctx_alt[v][1], base,
+                                 try_svg ? "svg" : "png");
+                    else
+                        snprintf(path, sizeof(path),
+                                 "%.400s/%.40s/%.200s.%s",
+                                 theme_dir, ctx_alt[v][0], base,
+                                 try_svg ? "svg" : "png");
+                    /* Same existence index the fallback search uses: a miss
+                     * costs a hash lookup instead of a failed open+decode.
+                     * The search order and every successful load are
+                     * unchanged, so the chosen icon cannot change. */
+                    if (!icon_index_has(theme_dir, path)) continue;
                     if (try_svg) {
                         cairo_surface_t *sf = icon_load_svg(path, target);
                         if (sf) return sf;
