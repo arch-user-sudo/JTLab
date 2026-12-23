@@ -9870,8 +9870,7 @@ static void draw_hover_row(cairo_t *cr, double x, double y, double w, double h,
 static void draw_toggle(cairo_t *cr, double x, double y, double w, double h,
                         int on, unsigned on_hex, int hover);
 static void draw_slider(cairo_t *cr, double x, double y, double w, double h,
-                        double pct, double knob_r, unsigned accent, double fill_a,
-                        double knob_a, int drag);
+                        double pct, unsigned accent, double fill_a);
 static void draw_hover_circle(cairo_t *cr, double cx, double cy,
                               double icon_sz, double pad);
 static PangoFontDescription *notif_font(void);
@@ -13432,14 +13431,13 @@ draw_toggle(cairo_t *cr, double x, double y, double w, double h, int on,
     cairo_fill(cr);
 }
 
-/* Track, fill and knob, shared by the volume and night-light sliders. x is the
- * left end of the track and y its centre line, so the knob lands on y. pct is
- * 0-100 and is clamped, so callers can pass a raw value. The fill is the
- * accent when accent is non-zero and the neutral fill colour otherwise; drag
- * repaints the knob in the accent while the slider is being dragged. */
+/* Track and fill, shared by the volume and night-light sliders. x is the
+ * left end of the track and y its centre line. pct is 0-100 and is clamped,
+ * so callers can pass a raw value. The fill is the accent when accent is
+ * non-zero and the neutral fill colour otherwise. */
 static void
 draw_slider(cairo_t *cr, double x, double y, double w, double h, double pct,
-            double knob_r, unsigned accent, double fill_a, double knob_a, int drag)
+            unsigned accent, double fill_a)
 {
     double r = h / 2.0;
     double fw = clampd(w * (pct > 100 ? 1.0 : pct / 100.0), 0, w);
@@ -13454,19 +13452,12 @@ draw_slider(cairo_t *cr, double x, double y, double w, double h, double pct,
     else
         cairo_set_source_rgba(cr, COLOR(VOL_SLIDER_FILL_HEX), VOL_SLIDER_FILL_A);
     cairo_new_path(cr);
-    /* Below one knob diameter the fill would poke out past the track's rounded
+    /* Below one track height the fill would poke out past the track's rounded
      * cap, so it is drawn square there instead. */
     if (fw >= r * 2)
         rounded_rect(cr, x, y - r, fw, h, r);
     else
         cairo_rectangle(cr, x, y - r, fw, h);
-    cairo_fill(cr);
-
-    cairo_set_source_rgba(cr, COLOR(FG_HEX), knob_a);
-    if (drag)
-        cairo_set_source_rgba(cr, COLOR(accent), 1.0);
-    cairo_new_path(cr);
-    cairo_arc(cr, x + fw, y, knob_r, 0, 2 * M_PI);
     cairo_fill(cr);
 }
 
@@ -16723,9 +16714,7 @@ night_light_draw(cairo_t *cr)
     /* Temperature slider */
     draw_slider(cr, g_nl.sx, g_nl.sy,
                 g_nl.sxmax - g_nl.sx, BLUE_SLIDER_H,
-                g_nl.pct, BLUE_KNOB_R, g_theme.accent,
-                ton ? 1.0 : 0.45, ton ? 1.0 : 0.7,
-                g_nl.dragging);
+                g_nl.pct, g_theme.accent, ton ? 1.0 : 0.45);
 
     char tlab[16];
     snprintf(tlab, sizeof(tlab), "%dK", blue_cur_temp());
@@ -17310,7 +17299,7 @@ flyout_draw_volume(cairo_t *cr, PangoLayout *pl)
         double sw = g_volpop.slider_x_max - g_volpop.slider_x_min;
         draw_slider(cr, sx, g_volpop.slider_y, sw, VOL_SLIDER_H,
                     g_box.vol_snap.has_value ? vol / VOLUME_MAX * 100.0 : 0.0,
-                    VOL_KNOB_R, g_theme.accent, VOL_SLIDER_FILL_A, 1.0, 0);
+                    g_theme.accent, VOL_SLIDER_FILL_A);
 
         char vlabel[8];
         snprintf(vlabel, sizeof(vlabel), "%d%%",
@@ -17664,10 +17653,11 @@ flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
                 cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
                 cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
                 if (i == 0) {
-                    /* speedometer */
+                    /* speedometer, oversized like the camera below */
                     double cxg = ix + WS_WP_ICON / 2.0;
                     double cyg = iy + WS_WP_ICON / 2.0 + 2;
-                    double rr = WS_WP_ICON / 2.0 - WS_ICON_INSET;
+                    double rr = WS_WP_ICON * NOTIF_ACTION_ICON_SCALE / 2.0 -
+                                WS_ICON_INSET;
                     cairo_new_path(cr);
                     cairo_arc(cr, cxg, cyg, rr, M_PI, 2 * M_PI);
                     cairo_stroke(cr);
@@ -17677,7 +17667,8 @@ flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
                     cairo_stroke(cr);
                     cairo_new_path(cr);
                     cairo_move_to(cr, cxg, cyg);
-                    cairo_line_to(cr, cxg + 4, cyg - 4);
+                    cairo_line_to(cr, cxg + 4 * NOTIF_ACTION_ICON_SCALE,
+                                  cyg - 4 * NOTIF_ACTION_ICON_SCALE);
                     cairo_stroke(cr);
                 } else if (i == 1) {
                     /* picture/frame */
@@ -17695,12 +17686,14 @@ flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
                     cairo_fill(cr);
                 } else {
                     /* camera: jthub's ICON_SCREENSHOT glyph, designed on a
-                     * 24x24 grid and scaled into the icon box. The scale
-                     * would shrink the stroke too, so compensate to keep the
-                     * bar's line weight. */
-                    double sc = WS_WP_ICON / 24.0;
+                     * 24x24 grid and scaled into the icon box, oversized like
+                     * the speedometer. The scale would shrink the stroke too,
+                     * so compensate to keep the bar's line weight. */
+                    double isz = WS_WP_ICON * NOTIF_ACTION_ICON_SCALE;
+                    double sc = isz / 24.0;
                     cairo_save(cr);
-                    cairo_translate(cr, ix, iy);
+                    cairo_translate(cr, ix + (WS_WP_ICON - isz) / 2.0,
+                                    iy + (WS_WP_ICON - isz) / 2.0);
                     cairo_scale(cr, sc, sc);
                     cairo_set_line_width(cr, WS_ICON_LW / sc);
                     cairo_rectangle(cr, 3, 7, 18, 12);
@@ -18640,6 +18633,24 @@ out:
     surf_half_end(cr, wrapped);
 }
 
+/* The bar normally stays keyboard-inert (interactivity NONE), but its popups
+ * need the keyboard: Escape and menu search must reach JTLab even when another
+ * exclusive layer surface (jthub) is mapped.  The xdg_popup grab alone is not
+ * enough -- it needs a recent input serial, which a bar covered by an overlay
+ * may never see -- so ask for the layer keyboard while a popup is up and hand
+ * it back when the last one goes away. */
+static void
+bar_update_keyboard_interactivity(void)
+{
+    if (!g_bar.layer_surface || !g_bar.surface) return;
+    int want = (g_bar.fly_ps.popup && g_bar.fly_ps.grabbed)
+        || g_bar.menu_ps.popup;
+    zwlr_layer_surface_v1_set_keyboard_interactivity(g_bar.layer_surface,
+        want ? ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_EXCLUSIVE
+             : ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+    wl_surface_commit(g_bar.surface);
+}
+
 static void
 menu_surface_create(struct bar *b)
 {
@@ -18679,6 +18690,7 @@ menu_surface_create(struct bar *b)
      * drag-and-drop either: the grab would replace the drag's. */
     if (g_wl.seat && g_pointer.last_serial && !dnd_in_progress())
         xdg_popup_grab(b->menu_ps.popup, g_wl.seat, g_pointer.last_serial);
+    bar_update_keyboard_interactivity();
 
     /* Keep the transparent full-width remainder click-through so a press there
      * dismisses the grab instead of being swallowed by the popup. */
@@ -18721,6 +18733,7 @@ menu_surface_destroy(struct bar *b)
     b->menu_ps.req_height = 0;
     b->menu_ps.cfg_width = 0;
     b->menu_ps.cfg_height = 0;
+    bar_update_keyboard_interactivity();
     menu_surface_free(b);
 }
 
@@ -19130,6 +19143,7 @@ flyout_surface_create(struct bar *b, int width, int height)
         if (!soft_only && g_wl.seat)
             xdg_popup_grab(b->fly_ps.popup, g_wl.seat, g_pointer.last_serial);
     }
+    bar_update_keyboard_interactivity();
 
     b->fly_ps.req_width = width;
     b->fly_ps.req_height = height;
@@ -19181,6 +19195,7 @@ flyout_surface_destroy(struct bar *b)
     b->fly_ps.cfg_width = 0;
     b->fly_ps.cfg_height = 0;
     b->fly_ps.grabbed = 0;
+    bar_update_keyboard_interactivity();
     flyout_surface_free(b);
     /* Strip gone: if the bar was revealed over fullscreen for a flyout,
      * start hiding it again (the timer rechecks the other popups). */

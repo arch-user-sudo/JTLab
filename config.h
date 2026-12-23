@@ -245,6 +245,11 @@
 #define WS_ICON_LW      1.3
 #define WS_ICON_INSET   (WS_ICON_LW / 2.0)
 
+/* The quick-action speedometer and camera glyphs carry less ink than the
+ * other icons at WS_WP_ICON (a half gauge and a glyph designed on a 24-unit
+ * grid), so they are drawn this much larger to read at the same weight. */
+#define NOTIF_ACTION_ICON_SCALE 1.2
+
 /* Floor for the width the bar's top-row popups share (workspaces, volume,
  * weather, calendar) so they line up as a single column. The workspace row can
  * be narrower than this on its own, so the shared width never drops below it. */
@@ -268,8 +273,7 @@
 #define BLUE_HEADER_H     30
 #define BLUE_SLIDER_TOP   8
 #define BLUE_BOX_H        (BLUE_HEADER_H + BLUE_SLIDER_TOP + BLUE_SLIDER_H + 12)
-#define BLUE_SLIDER_H     4
-#define BLUE_KNOB_R       5
+#define BLUE_SLIDER_H     9
 #define BLUE_TOGGLE_W     34
 #define BLUE_TOGGLE_H     18
 #define BLUE_TOGGLE_RPAD  8
@@ -303,13 +307,12 @@
 #define VOL_DEV_ROW_H   30
 #define VOL_ROW_H       36
 #define VOL_MUTE_ICON   20
-#define VOL_SLIDER_H    4
+#define VOL_SLIDER_H    9
 #define VOL_SLIDER_BG_HEX   0x4D4D4D
 #define VOL_SLIDER_BG_A     1.0
 /* Fallback fill; the live volume slider uses the wallpaper accent. */
 #define VOL_SLIDER_FILL_HEX 0x66B366
 #define VOL_SLIDER_FILL_A   1.0
-#define VOL_KNOB_R      5
 
 /* Notification popup (bell click). Runs from the bar up to the top of the
  * screen; the notification list fills the space between the header and the
