@@ -316,10 +316,18 @@
 
 /* Notification popup (bell click). Runs from the bar up to the top of the
  * screen; the notification list fills the space between the header and the
- * bottom cards, scrolling internally when it overflows. */
+ * bottom cards, scrolling internally when it overflows. Cards size to
+ * their text (see NOTIF_EXPAND_LINES); NOTIF_ROW_H is the pitch used until
+ * an entry's text is shaped, and the basis of POPUP_BODY_H below. */
 #define NOTIF_POPUP_WIDTH   380
 #define NOTIF_HEADER_H      40
 #define NOTIF_ROW_H         62
+/* Body lines shown on a collapsed card. A longer body (or a title that
+ * wraps past one line) gets an expand arrow under the text: collapsed it
+ * ellipsizes to this many lines, expanded it shows in full. */
+#define NOTIF_EXPAND_LINES  2
+#define NOTIF_EXPAND_W      24    /* expand-arrow hit box */
+#define NOTIF_EXPAND_H      18
 #define NOTIF_TRASH_ICON    13
 #define NOTIF_CLEAR_PAD_X   10
 #define NOTIF_CLEAR_H       22

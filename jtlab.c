@@ -9766,7 +9766,13 @@ struct notif_entry {
     PangoLayout *title_layout;
     PangoLayout *body_layout;
     PangoLayout *time_layout;
-    int title_h;
+    int title_h;            /* collapsed (one-line) title height */
+    int title_h_full;       /* title height wrapped in full */
+    int body_h;             /* collapsed body height */
+    int body_h_full;        /* body height wrapped in full */
+    int expanded;           /* this card is expanded to its full text */
+    int expandable;         /* full text exceeds the collapsed form */
+    int applied_expanded;   /* expanded form currently set on the layouts */
     int time_w, time_h;
     unsigned layout_gen;
     int layout_text_w;
@@ -9793,6 +9799,7 @@ struct notif_popup {
     AnimSrc *anim_src;
     int hover_row;
     int hover_trash;
+    int hover_expand;
     int hover_clear;
     int hover_ctrl;
     int hover_action;
@@ -9803,6 +9810,55 @@ struct notif_popup {
 
 static struct notif_popup g_npop = { 0 };
 static PangoFontDescription *g_notif_fd;
+
+/* Card heights. A card is sized to the text it shows: the title, plus the
+ * body wrapped to the text column when there is one, with an arrow row
+ * under the text when the full message does not fit the collapsed form.
+ * Heights are measured when the layouts are built (notif_entry_layouts_ensure);
+ * until then -- or if shaping is unavailable -- the fixed NOTIF_ROW_H pitch
+ * is used, so scroll/hit-test math always has a height to work with. */
+
+static int
+notif_entry_ready(const struct notif_entry *e)
+{
+    return e->title_layout && e->layout_gen == g_font_gen &&
+           e->layout_text_w == (int)g_npop.text_w;
+}
+
+static int
+notif_entry_row_h(const struct notif_entry *e)
+{
+    if (!notif_entry_ready(e)) return NOTIF_ROW_H;
+    int content_h = e->expanded ? e->title_h_full : e->title_h;
+    if (e->body_layout)
+        content_h += NOTIF_LINE_SPACING +
+                     (e->expanded ? e->body_h_full : e->body_h);
+    if (e->expandable)
+        content_h += NOTIF_LINE_SPACING + NOTIF_EXPAND_H;
+    return NOTIF_BOX_GAP + 2 * NOTIF_TEXT_PAD_Y + content_h;
+}
+
+/* Display rows run newest first: row 0 is the last entry stored. */
+static int
+notif_display_row_h(int row)
+{
+    return notif_entry_row_h(&g_notifs[g_n_notifs - 1 - row]);
+}
+
+static double
+notif_row_offset(int row)
+{
+    double off = 0;
+    for (int r = 0; r < row && r < g_n_notifs; r++)
+        off += notif_display_row_h(r);
+    return off;
+}
+
+static double
+notif_list_total_h(void)
+{
+    return notif_row_offset(g_n_notifs);
+}
 
 /* The sheet stays `open` while it slides out so the draw path keeps painting
  * live content, but it must not take input during that travel. */
@@ -10077,13 +10133,8 @@ notifpop_recalc_layout(void)
     g_npop.list_h = list_h;
     g_npop.h = g_npop.list_y + g_npop.list_h + bottom_h;
 
-    g_npop.max_scroll = fmax(0.0, g_n_notifs * NOTIF_ROW_H - g_npop.list_h);
-    if (g_npop.scroll > g_npop.max_scroll) g_npop.scroll = g_npop.max_scroll;
-    if (g_npop.scroll < 0) g_npop.scroll = 0;
-    if (g_npop.target_scroll > g_npop.max_scroll)
-        g_npop.target_scroll = g_npop.max_scroll;
-    if (g_npop.target_scroll < 0) g_npop.target_scroll = 0;
-
+    /* Row geometry first: card heights key on text_w, so it must be set
+     * before the scroll range is derived from the total list height. */
     g_npop.rows_x = px + MENU_PADDING;
     g_npop.rows_w = (px + pw - MENU_PADDING) - g_npop.rows_x;
     g_npop.text_x = g_npop.rows_x + NOTIF_BOX_PAD;
@@ -10091,6 +10142,13 @@ notifpop_recalc_layout(void)
     g_npop.time_right = g_npop.trash_cx - NOTIF_TRASH_ICON / 2.0 - 8;
     g_npop.time_left = g_npop.time_right - notif_time_text_w();
     g_npop.text_w = (g_npop.time_left - 8) - g_npop.text_x;
+
+    g_npop.max_scroll = fmax(0.0, notif_list_total_h() - g_npop.list_h);
+    if (g_npop.scroll > g_npop.max_scroll) g_npop.scroll = g_npop.max_scroll;
+    if (g_npop.scroll < 0) g_npop.scroll = 0;
+    if (g_npop.target_scroll > g_npop.max_scroll)
+        g_npop.target_scroll = g_npop.max_scroll;
+    if (g_npop.target_scroll < 0) g_npop.target_scroll = 0;
 
     g_npop.clear_w = notif_clear_text_w() + 2 * NOTIF_CLEAR_PAD_X;
     g_npop.clear_h = NOTIF_CLEAR_H;
@@ -10246,6 +10304,7 @@ npop_clear_hover(void)
 {
     g_npop.hover_row = -1;
     g_npop.hover_trash = 0;
+    g_npop.hover_expand = 0;
     g_npop.hover_clear = 0;
     g_npop.hover_ctrl = -1;
     g_npop.hover_action = -1;
@@ -10350,9 +10409,32 @@ notifpop_row_hit_test(double px, double py)
     if (!g_npop.open) return -1;
     if (px < g_npop.rows_x || px >= g_npop.rows_x + g_npop.rows_w) return -1;
     if (py < g_npop.list_y || py >= g_npop.list_y + g_npop.list_h) return -1;
-    int row = (int)((py - g_npop.list_y + g_npop.scroll) / NOTIF_ROW_H);
-    if (row < 0 || row >= g_n_notifs) return -1;
-    return row;
+    /* Rows have per-card heights; walk the offsets (list is capped at
+     * NOTIF_MAX, so this stays cheap enough for pointer motion). */
+    double y = py - g_npop.list_y + round(g_npop.scroll);
+    if (y < 0) return -1;
+    double acc = 0;
+    for (int row = 0; row < g_n_notifs; row++) {
+        acc += notif_display_row_h(row);
+        if (y < acc) return row;
+    }
+    return -1;
+}
+
+/* Top-left of a card's expand-arrow hit box: under the text it expands,
+ * at the text column's left edge. ry is the card row's top. */
+static void
+notif_expand_box(int row, double ry, double *x, double *y)
+{
+    struct notif_entry *e = &g_notifs[g_n_notifs - 1 - row];
+    double by = ry + NOTIF_BOX_GAP / 2.0 + NOTIF_TEXT_PAD_Y +
+                (double)(e->expanded ? e->title_h_full : e->title_h);
+    if (e->body_layout)
+        by += NOTIF_LINE_SPACING +
+              (double)(e->expanded ? e->body_h_full : e->body_h);
+    by += NOTIF_LINE_SPACING;
+    *x = g_npop.text_x;
+    *y = by;
 }
 
 static int
@@ -10361,11 +10443,25 @@ notifpop_trash_hit_test(double px, double py)
     if (!g_npop.open) return 0;
     int row = notifpop_row_hit_test(px, py);
     if (row < 0) return 0;
-    double tcy = g_npop.list_y + row * NOTIF_ROW_H - round(g_npop.scroll) +
-                 NOTIF_ROW_H / 2.0;
+    double tcy = g_npop.list_y + notif_row_offset(row) - round(g_npop.scroll) +
+                 notif_display_row_h(row) / 2.0;
     return in_rect(px, py, g_npop.trash_cx - NOTIF_TRASH_ICON / 2.0 - 5,
                    tcy - NOTIF_TRASH_ICON / 2.0 - 5,
                    NOTIF_TRASH_ICON + 10, NOTIF_TRASH_ICON + 10);
+}
+
+static int
+notifpop_expand_hit_test(double px, double py)
+{
+    if (!g_npop.open) return 0;
+    int row = notifpop_row_hit_test(px, py);
+    if (row < 0) return 0;
+    struct notif_entry *e = &g_notifs[g_n_notifs - 1 - row];
+    if (!e->expandable) return 0;
+    double ry = g_npop.list_y + notif_row_offset(row) - round(g_npop.scroll);
+    double bx, by;
+    notif_expand_box(row, ry, &bx, &by);
+    return in_rect(px, py, bx, by, NOTIF_EXPAND_W, NOTIF_EXPAND_H);
 }
 
 static int
@@ -10656,6 +10752,8 @@ notif_add(const char *app_name, const char *app_id, const char *summary,
     g_strlcpy(e->app_id, app_id ? app_id : "", sizeof(e->app_id));
     g_strlcpy(e->summary, summary ? summary : "", sizeof(e->summary));
     g_strlcpy(e->body, body ? body : "", sizeof(e->body));
+    /* A new or replaced message starts collapsed. */
+    e->expanded = 0;
     /* Shape the row text at arrival, not at next panel open. */
     notif_entry_layouts_warm(e);
     notif_store_save();
@@ -10732,6 +10830,7 @@ notifpop_hover_refresh(int on_bar)
 {
     int old_row = g_npop.hover_row;
     int old_trash = g_npop.hover_trash;
+    int old_expand = g_npop.hover_expand;
     int old_clear = g_npop.hover_clear;
     int old_ctrl = g_npop.hover_ctrl;
     int old_action = g_npop.hover_action;
@@ -10748,6 +10847,8 @@ notifpop_hover_refresh(int on_bar)
             ? notifpop_row_hit_test(g_pointer.x, g_pointer.y) : -1;
         g_npop.hover_trash = on_bar && g_npop.hover_row >= 0
             ? notifpop_trash_hit_test(g_pointer.x, g_pointer.y) : 0;
+        g_npop.hover_expand = on_bar && g_npop.hover_row >= 0
+            ? notifpop_expand_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_clear = on_bar
             ? notifpop_clear_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_night = on_bar
@@ -10760,6 +10861,7 @@ notifpop_hover_refresh(int on_bar)
         npop_clear_hover();
     }
     return old_row != g_npop.hover_row || old_trash != g_npop.hover_trash ||
+           old_expand != g_npop.hover_expand ||
            old_clear != g_npop.hover_clear || old_ctrl != g_npop.hover_ctrl ||
            old_action != g_npop.hover_action ||
            old_night != g_npop.hover_night ||
@@ -13051,7 +13153,13 @@ notif_entry_layouts_drop(struct notif_entry *e)
     g_clear_object(&e->title_layout);
     g_clear_object(&e->body_layout);
     g_clear_object(&e->time_layout);
-    e->title_h = 0;
+    e->title_h = e->title_h_full = 0;
+    e->body_h = e->body_h_full = 0;
+    e->expandable = 0;
+    e->applied_expanded = 0;
+    /* e->expanded survives: dropping cached text (font/width change) must
+     * not collapse a card the user expanded. New text resets it in
+     * notif_add. */
     e->time_w = e->time_h = 0;
     e->layout_gen = 0;
     e->layout_text_w = 0;
@@ -13064,11 +13172,38 @@ notif_layouts_drop_all(void)
         notif_entry_layouts_drop(&g_notifs[i]);
 }
 
+/* Put the layouts in their collapsed or expanded form, matching the
+ * heights measured in notif_entry_layouts_ensure. Collapsed: title
+ * ellipsized to one line (the old behaviour), body ellipsized to
+ * NOTIF_EXPAND_LINES lines via a negative (line-count) height. Expanded:
+ * no ellipsizing, text wraps in full. Only called from the layout build
+ * and when e->expanded has just been toggled, so the per-frame draw path
+ * never re-shapes for it. */
+static void
+notif_entry_apply_expanded(struct notif_entry *e)
+{
+    if (e->title_layout) {
+        pango_layout_set_wrap(e->title_layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_ellipsize(e->title_layout,
+            e->expanded ? PANGO_ELLIPSIZE_NONE : PANGO_ELLIPSIZE_END);
+        pango_layout_set_height(e->title_layout, -1);
+    }
+    if (e->body_layout) {
+        pango_layout_set_wrap(e->body_layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_ellipsize(e->body_layout,
+            e->expanded ? PANGO_ELLIPSIZE_NONE : PANGO_ELLIPSIZE_END);
+        pango_layout_set_height(e->body_layout,
+            e->expanded ? -1 : -NOTIF_EXPAND_LINES);
+    }
+    e->applied_expanded = e->expanded;
+}
+
 /* Build (or reuse) this entry's shaped row text. The layouts live in the
  * shared Pango context; update_layout rebinds them to the current cairo
- * context each draw (cheap -- no re-shaping). Fonts/widths match exactly
- * what the old per-frame scratch-layout code produced: title and body at
- * clock_font() size with ellipsized width, time at clock_font(). */
+ * context each draw (cheap -- no re-shaping). Title and body are at
+ * clock_font() size, measured both collapsed (ellipsized) and in full
+ * (wrapped) so the card can size itself and expand on demand; time at
+ * clock_font(). */
 static void
 notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
 {
@@ -13080,6 +13215,10 @@ notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
             pango_cairo_update_layout(cr, e->body_layout);
         if (e->time_layout)
             pango_cairo_update_layout(cr, e->time_layout);
+        /* The card was toggled since these were shaped: re-apply the
+         * ellipsize form only, the cached heights already cover both. */
+        if (e->applied_expanded != e->expanded)
+            notif_entry_apply_expanded(e);
         return;
     }
 
@@ -13104,16 +13243,40 @@ notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
     pango_layout_set_markup(e->title_layout, t->str, -1);
     g_string_free(t, TRUE);
     pango_layout_set_width(e->title_layout, text_w * PANGO_SCALE);
-    pango_layout_set_ellipsize(e->title_layout, PANGO_ELLIPSIZE_END);
-    pango_layout_get_pixel_size(e->title_layout, NULL, &e->title_h);
+    /* Measure the title in full first (wrapped, no ellipsizing); the
+     * collapsed measurement below restores the one-line ellipsized form.
+     * Anything past one line makes the card expandable. */
+    pango_layout_set_wrap(e->title_layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_ellipsize(e->title_layout, PANGO_ELLIPSIZE_NONE);
+    pango_layout_get_pixel_size(e->title_layout, NULL, &e->title_h_full);
+    int title_lines = pango_layout_get_line_count(e->title_layout);
 
+    int body_lines = 0;
     if (e->body[0]) {
         pango_layout_set_font_description(e->body_layout, clock_font());
         pango_layout_set_text(e->body_layout, e->body, -1);
         pango_layout_set_width(e->body_layout, text_w * PANGO_SCALE);
-        pango_layout_set_ellipsize(e->body_layout, PANGO_ELLIPSIZE_END);
+        /* WORD_CHAR so long words/URLs break at the column edge instead
+         * of running over the time/trash end of the card. */
+        pango_layout_set_wrap(e->body_layout, PANGO_WRAP_WORD_CHAR);
+        pango_layout_set_ellipsize(e->body_layout, PANGO_ELLIPSIZE_NONE);
+        pango_layout_get_pixel_size(e->body_layout, NULL, &e->body_h_full);
+        body_lines = pango_layout_get_line_count(e->body_layout);
     } else {
         g_clear_object(&e->body_layout);
+    }
+    e->expandable = (title_lines > 1 ||
+                     body_lines > NOTIF_EXPAND_LINES);
+
+    /* Collapsed heights: title ellipsized to one line, body to
+     * NOTIF_EXPAND_LINES lines. notif_entry_apply_expanded below then
+     * flips to the expanded form when the card is expanded. */
+    pango_layout_set_ellipsize(e->title_layout, PANGO_ELLIPSIZE_END);
+    pango_layout_get_pixel_size(e->title_layout, NULL, &e->title_h);
+    if (e->body_layout) {
+        pango_layout_set_ellipsize(e->body_layout, PANGO_ELLIPSIZE_END);
+        pango_layout_set_height(e->body_layout, -NOTIF_EXPAND_LINES);
+        pango_layout_get_pixel_size(e->body_layout, NULL, &e->body_h);
     }
 
     char ts[16];
@@ -13125,6 +13288,7 @@ notif_entry_layouts_ensure(struct notif_entry *e, cairo_t *cr)
     pango_layout_set_text(e->time_layout, ts, -1);
     pango_layout_get_pixel_size(e->time_layout, &e->time_w, &e->time_h);
 
+    notif_entry_apply_expanded(e);
     e->layout_gen = g_font_gen;
     e->layout_text_w = text_w;
 }
@@ -13158,13 +13322,19 @@ notif_layouts_warm_all(void)
 }
 
 static void
-notif_draw_row(cairo_t *cr, int row)
+notif_draw_row(cairo_t *cr, int row, double ry)
 {
     struct notif_entry *e = &g_notifs[g_n_notifs - 1 - row];
-    double ry = g_npop.list_y + row * NOTIF_ROW_H - round(g_npop.scroll);
     double row_w = g_npop.rows_w;
     double box_y = ry + NOTIF_BOX_GAP / 2.0;
-    double box_h = NOTIF_ROW_H - NOTIF_BOX_GAP;
+
+    /* Title/body/time come from the entry's cached layouts -- shaped once,
+     * then blitted (text-show only) on every following frame. Shape first,
+     * so the card height below keys on the measured text. */
+    notif_entry_layouts_ensure(e, cr);
+    double row_h = notif_entry_row_h(e);
+    double box_h = row_h - NOTIF_BOX_GAP;
+    int title_h = e->expanded ? e->title_h_full : e->title_h;
 
     cairo_set_source_rgba(cr, COLOR(NOTIF_BOX_HEX), NOTIF_BOX_A);
     rounded_rect(cr, g_npop.rows_x, box_y, row_w, box_h, 6);
@@ -13175,9 +13345,6 @@ notif_draw_row(cairo_t *cr, int row)
                        6, MENU_HOVER_A * 0.5);
     }
 
-    /* Title/body/time come from the entry's cached layouts -- shaped once,
-     * then blitted (text-show only) on every following frame. */
-    notif_entry_layouts_ensure(e, cr);
     if (e->title_layout) {
         cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.95);
         cairo_move_to(cr, g_npop.text_x, box_y + NOTIF_TEXT_PAD_Y);
@@ -13185,19 +13352,46 @@ notif_draw_row(cairo_t *cr, int row)
     }
     if (e->body_layout) {
         cairo_move_to(cr, g_npop.text_x,
-                      box_y + NOTIF_TEXT_PAD_Y + e->title_h +
+                      box_y + NOTIF_TEXT_PAD_Y + title_h +
                       NOTIF_LINE_SPACING);
         pango_cairo_show_layout(cr, e->body_layout);
     }
     if (e->time_layout) {
         cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.85);
         cairo_move_to(cr, g_npop.time_right - e->time_w,
-                      ry + NOTIF_ROW_H / 2.0 - e->time_h / 2.0);
+                      ry + row_h / 2.0 - e->time_h / 2.0);
         pango_cairo_show_layout(cr, e->time_layout);
     }
 
+    /* Expand/collapse arrow under the text (only when the full message
+     * does not fit the collapsed form). Down = collapsed, up = expanded. */
+    if (e->expandable) {
+        double bx, by;
+        notif_expand_box(row, ry, &bx, &by);
+        double ecx = bx + NOTIF_EXPAND_W / 2.0;
+        double ecy = by + NOTIF_EXPAND_H / 2.0;
+        int eover = g_npop.hover_expand && g_npop.hover_row == row;
+        if (eover)
+            draw_hover_circle(cr, ecx, ecy, 10, 4);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), eover ? 1.0 : 0.6);
+        cairo_set_line_width(cr, WS_ICON_LW);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_new_path(cr);
+        if (e->expanded) {
+            cairo_move_to(cr, ecx - 5, ecy + 3);
+            cairo_line_to(cr, ecx, ecy - 3);
+            cairo_line_to(cr, ecx + 5, ecy + 3);
+        } else {
+            cairo_move_to(cr, ecx - 5, ecy - 3);
+            cairo_line_to(cr, ecx, ecy + 3);
+            cairo_line_to(cr, ecx + 5, ecy - 3);
+        }
+        cairo_stroke(cr);
+    }
+
     double tcx = g_npop.trash_cx;
-    double tcy = ry + NOTIF_ROW_H / 2.0;
+    double tcy = ry + row_h / 2.0;
     int over = g_npop.hover_trash && g_npop.hover_row == row;
     if (over)
         draw_hover_circle(cr, tcx, tcy, NOTIF_TRASH_ICON, 4);
@@ -17741,12 +17935,17 @@ flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
         cairo_rectangle(cr, g_npop.rows_x, g_npop.list_y,
                         g_npop.rows_w, g_npop.list_h);
         cairo_clip(cr);
-        int first = (int)(lround(g_npop.scroll) / NOTIF_ROW_H);
-        for (int i = first; i < g_n_notifs; i++) {
-            double ry = g_npop.list_y + i * NOTIF_ROW_H - round(g_npop.scroll);
+        double off = 0;
+        for (int i = 0; i < g_n_notifs; i++) {
+            /* Shape before measuring, so the pitch matches the card
+             * about to be drawn even on a rebuild frame. */
+            notif_entry_layouts_ensure(&g_notifs[g_n_notifs - 1 - i], cr);
+            double rh = notif_display_row_h(i);
+            double ry = g_npop.list_y + off - round(g_npop.scroll);
+            off += rh;
             if (ry >= g_npop.list_y + g_npop.list_h) break;
-            if (ry + NOTIF_ROW_H <= g_npop.list_y) continue;
-            notif_draw_row(cr, i);
+            if (ry + rh <= g_npop.list_y) continue;
+            notif_draw_row(cr, i, ry);
         }
         cairo_restore(cr);
 
@@ -21729,6 +21928,14 @@ pointer_press_notifications(uint32_t button, uint32_t time)
             if (button == BTN_LEFT &&
                 notifpop_trash_hit_test(g_pointer.x, g_pointer.y)) {
                 notif_remove_idx(g_n_notifs - 1 - row, 2);
+                return 1;
+            }
+            if (button == BTN_LEFT &&
+                notifpop_expand_hit_test(g_pointer.x, g_pointer.y)) {
+                struct notif_entry *e = &g_notifs[g_n_notifs - 1 - row];
+                e->expanded = !e->expanded;
+                notifpop_recalc_layout();
+                render_request();
                 return 1;
             }
             if (button == BTN_LEFT) {
