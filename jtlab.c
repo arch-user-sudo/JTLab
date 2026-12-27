@@ -21252,10 +21252,11 @@ hover_delay_set(struct hover_delay *d, struct hover_target target, unsigned dela
     d->shown = 0;
     d->show_us = 0;
     popup_size_changed();
-    if (target.kind == HOVER_NONE) {
-        hover_delay_render(d);
+    /* Hide the previous tooltip immediately on any target change (including
+     * moving to the next app), then schedule the new one if needed. */
+    hover_delay_render(d);
+    if (target.kind == HOVER_NONE)
         return;
-    }
     if (!g_sni.glib_ctx) return;
     GSource *src = g_timeout_source_new(delay_ms);
     g_source_set_callback(src, hover_delay_fire, d, NULL);
@@ -21359,9 +21360,7 @@ bar_hover_refresh(int on_bar, int on_fly)
             if (on_bar || on_fly) {
                 gpopup_hover_close_cancel();
                 if (on_bar && hover_target.kind != HOVER_NONE &&
-                    !hover_target_eq(hover_target, g_gpopup.hover_src) &&
-                    (hover_target.kind == HOVER_GROUP ||
-                     pinned_running(hover_target.index)))
+                    !hover_target_eq(hover_target, g_gpopup.hover_src))
                     gpopup_close();
             } else {
                 gpopup_hover_close_schedule();
