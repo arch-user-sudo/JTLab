@@ -2661,9 +2661,48 @@ png_load(const char *path, int target)
     return out;
 }
 
+static char g_icon_theme_cfg[128] = {0};
+
+static void
+icon_theme_config_load(void)
+{
+    g_icon_theme_cfg[0] = '\0';
+    const char *home = getenv("HOME");
+    if (!home || !*home) return;
+    char path[512];
+    snprintf(path, sizeof path, "%s/.config/jt/appearance.conf", home);
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        char *end = s + strlen(s);
+        while (end > s && (end[-1] == '\n' || end[-1] == '\r' ||
+                           end[-1] == ' ' || end[-1] == '\t'))
+            *--end = '\0';
+        if (!*s || *s == '#') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = s;
+        char *val = eq + 1;
+        char *ke = key + strlen(key);
+        while (ke > key && (ke[-1] == ' ' || ke[-1] == '\t')) *--ke = '\0';
+        while (*val == ' ' || *val == '\t') val++;
+        if (!strcasecmp(key, "icon_theme") && *val) {
+            snprintf(g_icon_theme_cfg, sizeof g_icon_theme_cfg, "%s", val);
+            break;
+        }
+    }
+    fclose(f);
+}
+
 static char *
 icon_theme_name(void)
 {
+    if (g_icon_theme_cfg[0]) return g_icon_theme_cfg;
+
     static char name[128] = {0};
     if (name[0]) return name;
 
@@ -3220,6 +3259,8 @@ icon_load(const char *icon_name)
 static void
 apps_load_icons(void)
 {
+    static int theme_loaded;
+    if (!theme_loaded) { icon_theme_config_load(); theme_loaded = 1; }
     for (int i = 0; i < g_app.n_apps; i++) {
         if (g_app.apps[i].icon) continue;
         g_app.apps[i].icon = icon_load(g_app.apps[i].icon_name);
@@ -3231,6 +3272,38 @@ apps_load_icons(void)
                 g_app.apps[i].icon != icon_fallback());
 #endif
     }
+}
+
+static void
+icon_theme_reload(void)
+{
+    char old[sizeof g_icon_theme_cfg];
+    snprintf(old, sizeof old, "%s", g_icon_theme_cfg);
+    icon_theme_config_load();
+    if (!strcmp(old, g_icon_theme_cfg))
+        return;
+
+    for (int i = 0; i < g_theme_cache_n; i++) {
+        free(g_theme_cache[i].dir);
+        free(g_theme_cache[i].dirs);
+        g_theme_cache[i].dir = NULL;
+        g_theme_cache[i].dirs = NULL;
+        g_theme_cache[i].n_dirs = 0;
+        g_theme_cache[i].n_inherits = 0;
+    }
+    g_theme_cache_n = 0;
+
+    if (g_icon_files) { g_hash_table_destroy(g_icon_files); g_icon_files = NULL; }
+    if (g_icon_indexed) { g_hash_table_destroy(g_icon_indexed); g_icon_indexed = NULL; }
+
+    for (int i = 0; i < g_app.n_apps; i++) {
+        if (g_app.apps[i].icon) {
+            cairo_surface_destroy(g_app.apps[i].icon);
+            g_app.apps[i].icon = NULL;
+        }
+    }
+    apps_load_icons();
+    render_request();
 }
 
 static int
@@ -5801,6 +5874,96 @@ exec_clean(const char *src, char *dst, size_t dst_sz)
     dst[di] = '\0';
 }
 
+static void
+create_desktop_shortcut(int app_idx)
+{
+    if (app_idx < 0 || app_idx >= g_app.n_apps) return;
+    const struct app_entry *a = &g_app.apps[app_idx];
+
+    const char *home = getenv("HOME");
+    if (!home || !*home) return;
+
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/Desktop", home);
+
+    const char *cfg = getenv("XDG_CONFIG_HOME");
+    char cfgpath[PATH_MAX];
+    if (cfg && *cfg)
+        snprintf(cfgpath, sizeof(cfgpath), "%s/user-dirs.dirs", cfg);
+    else
+        snprintf(cfgpath, sizeof(cfgpath), "%s/.config/user-dirs.dirs", home);
+
+    FILE *cf = fopen(cfgpath, "r");
+    if (cf) {
+        char line[512];
+        while (fgets(line, sizeof(line), cf)) {
+            char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "XDG_DESKTOP_DIR=", 16) != 0) continue;
+            char *v = p + 16;
+            while (*v == ' ' || *v == '\t') v++;
+            size_t l = strlen(v);
+            while (l && (v[l - 1] == '\n' || v[l - 1] == '\r' ||
+                         v[l - 1] == ' ' || v[l - 1] == '\t'))
+                v[--l] = '\0';
+            if (l >= 2 && v[0] == '"' && v[l - 1] == '"') {
+                v[l - 1] = '\0';
+                v++;
+                l -= 2;
+            }
+            if (strncmp(v, "$HOME/", 6) == 0)
+                snprintf(dir, sizeof(dir), "%s/%s", home, v + 6);
+            else if (strcmp(v, "$HOME") == 0)
+                snprintf(dir, sizeof(dir), "%s", home);
+            else if (v[0] == '/')
+                snprintf(dir, sizeof(dir), "%s", v);
+            break;
+        }
+        fclose(cf);
+    }
+
+    mkdir(dir, 0755);
+
+    char name[256];
+    if (a->desktop_id && a->desktop_id[0]) {
+        snprintf(name, sizeof(name), "%s", a->desktop_id);
+        size_t nl = strlen(name);
+        if (nl < 8 || strcasecmp(name + nl - 8, ".desktop") != 0)
+            snprintf(name, sizeof(name), "%s.desktop", a->desktop_id);
+    } else {
+        char base[200];
+        size_t j = 0;
+        for (const char *s = a->name ? a->name : "app"; *s && j + 1 < sizeof(base); s++) {
+            unsigned char c = (unsigned char)*s;
+            if (isalnum(c) || c == '-' || c == '_')
+                base[j++] = (char)c;
+            else if (j && base[j - 1] != '-')
+                base[j++] = '-';
+        }
+        if (!j) base[j++] = 'a', base[j++] = 'p', base[j++] = 'p';
+        base[j] = '\0';
+        snprintf(name, sizeof(name), "%s.desktop", base);
+    }
+
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+
+    struct stat st;
+    if (stat(path, &st) == 0)
+        return;
+
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "[Desktop Entry]\nType=Application\n");
+    fprintf(f, "Name=%s\n", a->name ? a->name : "App");
+    fprintf(f, "Exec=%s\n", a->exec ? a->exec : "");
+    if (a->icon_name && a->icon_name[0])
+        fprintf(f, "Icon=%s\n", a->icon_name);
+    fprintf(f, "Terminal=%s\n", a->terminal ? "true" : "false");
+    fclose(f);
+    chmod(path, 0755);
+}
+
 /* Run a command, optionally in a terminal. */
 static void
 run_cmd(const char *cmd, int terminal)
@@ -6521,7 +6684,7 @@ ctx_open(int app_idx, double x, double y)
 {
     g_ctx.open = 1;
     g_ctx.target_app = app_idx;
-    g_ctx.n_items = 3;
+    g_ctx.n_items = 4;
 
     double cw = CTX_WIDTH;
     double ch = g_ctx.n_items * CTX_ROW_HEIGHT;
@@ -8588,13 +8751,13 @@ gaming_mode_load(void)
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof(line), f)) {
-        char *s = line;
-        while (*s == ' ' || *s == '\t') s++;
-        if (!*s || *s == '#') continue;
-        char *eq = strchr(s, '=');
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (!*p || *p == '#') continue;
+        char *eq = strchr(p, '=');
         if (!eq) continue;
         *eq = '\0';
-        char *key = s;
+        char *key = p;
         char *val = eq + 1;
         char *ke = key + strlen(key);
         while (ke > key && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r' || ke[-1] == '\n')) *--ke = '\0';
@@ -8631,6 +8794,7 @@ gaming_mode_apply(void)
     gaming_mode_save();
     theme_send_line("jtlabwc", g_gaming.on ? "gaming on\n" : "gaming off\n");
 }
+
 
 static int
 wspop_rows(void)
@@ -10121,7 +10285,7 @@ notif_nowplay_card_h(void)
 static double
 notif_actions_card_h(void)
 {
-    /* Night light block, gaming mode toggle, action buttons, radio row. */
+    /* Night light, gaming mode, action buttons, radio row. */
     return NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP +
            NOTIF_GAMING_H + NOTIF_NL_GAP +
            NOTIF_ACTION_H + NOTIF_NL_GAP + NOTIF_RADIO_H + NOTIF_BOX_PAD;
@@ -10927,7 +11091,6 @@ notifpop_hover_refresh(int on_bar)
     int old_action = g_npop.hover_action;
     int old_night = g_npop.hover_night;
     int old_night_toggle = g_npop.hover_night_toggle;
-    int old_gaming = g_npop.hover_gaming;
     int old_radio = g_npop.hover_radio;
     /* A sheet sliding closed takes no input: its drawn position is in
      * transit, so hit tests at rest coords would highlight the wrong rows
@@ -10947,8 +11110,6 @@ notifpop_hover_refresh(int on_bar)
             ? notifpop_night_area_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_night_toggle = on_bar
             ? notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
-        g_npop.hover_gaming = on_bar
-            ? notifpop_gaming_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_radio = on_bar
             ? notifpop_radio_hit_test(g_pointer.x, g_pointer.y) : -1;
     } else {
@@ -10960,7 +11121,6 @@ notifpop_hover_refresh(int on_bar)
            old_action != g_npop.hover_action ||
            old_night != g_npop.hover_night ||
            old_night_toggle != g_npop.hover_night_toggle ||
-           old_gaming != g_npop.hover_gaming ||
            old_radio != g_npop.hover_radio;
 }
 
@@ -15841,7 +16001,10 @@ menu_draw(cairo_t *cr, PangoLayout *pl, double mh)
                 draw_hover_row(cr, cr2_x, row_y, cw, CTX_ROW_HEIGHT,
                                0, MENU_HOVER_A);
             }
-            const char *lbl = (i == 0) ? pin_label : (i == 1 ? mid_label : "Launch");
+            const char *lbl = "Launch";
+            if (i == 0) lbl = pin_label;
+            else if (i == 1) lbl = mid_label;
+            else if (i == 2) lbl = "Create desktop shortcut";
             draw_vcenter_text(cr, pl, lbl, cr2_x + 10,
                               row_y, CTX_ROW_HEIGHT,
                               COLOR(MENU_FG_HEX), 1.0, 0, 0);
@@ -16918,20 +17081,13 @@ gaming_mode_draw(cairo_t *cr)
     double box_y = g_gaming.box_y;
     double box_w = g_gaming.box_w;
     double box_h = g_gaming.box_h;
-    int hover = g_npop.hover_gaming;
     int on = g_gaming.on;
 
-    if (hover) {
-        draw_hover_row(cr, box_x, box_y, box_w, box_h,
-                       WS_WP_BTN_R, MENU_HOVER_A);
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.20);
-    } else {
-        cairo_new_path(cr);
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
-        rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
-        cairo_fill(cr);
-        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.10);
-    }
+    cairo_new_path(cr);
+    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
+    rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
+    cairo_fill(cr);
+    cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.10);
     cairo_set_line_width(cr, 1.0);
     cairo_new_path(cr);
     rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
@@ -16950,7 +17106,7 @@ gaming_mode_draw(cairo_t *cr)
 
     draw_toggle(cr, g_gaming.toggle_x, g_gaming.toggle_y,
                 BLUE_TOGGLE_W, BLUE_TOGGLE_H, on,
-                g_theme.accent, hover);
+                g_theme.accent, 0);
 }
 
 /* Night light control drawn at the top of the notification quick-actions card.
@@ -22111,6 +22267,9 @@ pointer_press_menu_ctx(uint32_t button, uint32_t time)
             } else if (idx == 1) {
                 mid_pinned_toggle(g_ctx.target_app);
                 ctx_close();
+            } else if (idx == 2) {
+                create_desktop_shortcut(g_ctx.target_app);
+                ctx_close();
             } else {
                 dismiss_for_app_focus();
                 run_cmd(g_app.apps[g_ctx.target_app].exec, g_app.apps[g_ctx.target_app].terminal);
@@ -24658,9 +24817,10 @@ ctl_read_buf_done(GObject *src, GAsyncResult *res, gpointer data)
             menu_toggle_ctl();
         else if (g_str_has_prefix(ctx->buf, "screenshot"))
             shot_begin();
-        else if (g_str_has_prefix(ctx->buf, "reload"))
+        else if (g_str_has_prefix(ctx->buf, "reload")) {
             profile_config_reload();
-        else if (g_str_has_prefix(ctx->buf, "fonts"))
+            icon_theme_reload();
+        } else if (g_str_has_prefix(ctx->buf, "fonts"))
             fonts_reload();
         else if (g_str_has_prefix(ctx->buf, "next"))
             gpopup_select_next();
