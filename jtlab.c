@@ -8561,6 +8561,77 @@ struct night_light {
 
 static struct night_light g_nl = { 0 };
 
+struct gaming_mode {
+    int on;
+    int visible;
+    double box_x, box_y, box_w, box_h;
+    double toggle_x, toggle_y;
+};
+
+static struct gaming_mode g_gaming = { 0 };
+
+static void
+gaming_mode_path(char *out, size_t n)
+{
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = g_get_home_dir();
+    snprintf(out, n, "%s/.config/jt/gamemode.conf", home);
+}
+
+static void
+gaming_mode_load(void)
+{
+    char path[256];
+    gaming_mode_path(path, sizeof(path));
+    g_gaming.on = 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s || *s == '#') continue;
+        char *eq = strchr(s, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *key = s;
+        char *val = eq + 1;
+        char *ke = key + strlen(key);
+        while (ke > key && (ke[-1] == ' ' || ke[-1] == '\t' || ke[-1] == '\r' || ke[-1] == '\n')) *--ke = '\0';
+        while (*val == ' ' || *val == '\t') val++;
+        char *ve = val + strlen(val);
+        while (ve > val && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\r' || ve[-1] == '\n')) *--ve = '\0';
+        if (strcmp(key, "gaming_frame_pacing") && strcmp(key, "gaming") && strcmp(key, "gamemode"))
+            continue;
+        g_gaming.on = (!strcasecmp(val, "true") || !strcasecmp(val, "on") ||
+                       !strcasecmp(val, "yes") || !strcmp(val, "1")) ? 1 : 0;
+    }
+    fclose(f);
+}
+
+static void
+gaming_mode_save(void)
+{
+    char path[256];
+    char dir[256];
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = g_get_home_dir();
+    gaming_mode_path(path, sizeof(path));
+    snprintf(dir, sizeof(dir), "%s/.config/jt", home);
+    g_mkdir_with_parents(dir, 0755);
+    FILE *f = fopen(path, "w");
+    if (!f) return;
+    fprintf(f, "gaming_frame_pacing=%s\n", g_gaming.on ? "true" : "false");
+    fclose(f);
+}
+
+static void
+gaming_mode_apply(void)
+{
+    gaming_mode_save();
+    theme_send_line("jtlabwc", g_gaming.on ? "gaming on\n" : "gaming off\n");
+}
+
 static int
 wspop_rows(void)
 {
@@ -9805,6 +9876,7 @@ struct notif_popup {
     int hover_action;
     int hover_night;
     int hover_night_toggle;
+    int hover_gaming;
     int hover_radio;            /* RADIO_* index, -1 = none */
 };
 
@@ -10044,14 +10116,14 @@ notif_nowplay_card_h(void)
 #define NOTIF_ACTION_H 48.0
 #define NOTIF_NL_GAP 8.0
 #define NOTIF_RADIO_H 48.0
+#define NOTIF_GAMING_H 56.0
 
 static double
 notif_actions_card_h(void)
 {
-    /* Night light block on top, then the Speedtest / Wallpaper / Screenshot
-     * buttons, then the Wi-Fi / Bluetooth / Airplane row at the bottom of
-     * the card, with the card's inner padding around the whole stack. */
+    /* Night light block, gaming mode toggle, action buttons, radio row. */
     return NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP +
+           NOTIF_GAMING_H + NOTIF_NL_GAP +
            NOTIF_ACTION_H + NOTIF_NL_GAP + NOTIF_RADIO_H + NOTIF_BOX_PAD;
 }
 
@@ -10069,7 +10141,8 @@ static double
 notif_radio_row_y(void)
 {
     return notif_actions_card_y() + NOTIF_BOX_PAD + BLUE_BOX_H +
-           NOTIF_NL_GAP + NOTIF_ACTION_H + NOTIF_NL_GAP;
+           NOTIF_NL_GAP + NOTIF_GAMING_H + NOTIF_NL_GAP +
+           NOTIF_ACTION_H + NOTIF_NL_GAP;
 }
 
 /* Height of everything pinned below the notification list: the Now Playing
@@ -10174,6 +10247,15 @@ notifpop_recalc_layout(void)
     g_nl.sxmax = box_right - 8.0 - 46.0;
     if (g_nl.sxmax < g_nl.sx) g_nl.sxmax = g_nl.sx;
     g_nl.visible = 1;
+
+    g_gaming.box_x = g_npop.rows_x + NOTIF_BOX_PAD;
+    g_gaming.box_y = g_nl.box_y + g_nl.box_h + NOTIF_NL_GAP;
+    g_gaming.box_w = g_npop.rows_w - 2 * NOTIF_BOX_PAD;
+    g_gaming.box_h = NOTIF_GAMING_H;
+    double gbox_right = g_gaming.box_x + g_gaming.box_w;
+    g_gaming.toggle_x = gbox_right - BLUE_TOGGLE_RPAD - BLUE_TOGGLE_W;
+    g_gaming.toggle_y = g_gaming.box_y + (BLUE_HEADER_H - BLUE_TOGGLE_H) / 2.0;
+    g_gaming.visible = 1;
 }
 
 static void mpris_refresh(void);
@@ -10310,6 +10392,7 @@ npop_clear_hover(void)
     g_npop.hover_action = -1;
     g_npop.hover_night = 0;
     g_npop.hover_night_toggle = 0;
+    g_npop.hover_gaming = 0;
     g_npop.hover_radio = -1;
 }
 
@@ -10496,6 +10579,14 @@ notifpop_night_area_hit_test(double px, double py)
 }
 
 static int
+notifpop_gaming_hit_test(double px, double py)
+{
+    if (!g_npop.open || !g_gaming.visible) return 0;
+    return in_rect(px, py, g_gaming.box_x, g_gaming.box_y,
+                   g_gaming.box_w, g_gaming.box_h);
+}
+
+static int
 notifpop_action_hit_test(double px, double py)
 {
     if (!g_npop.open) return -1;
@@ -10505,7 +10596,7 @@ notifpop_action_hit_test(double px, double py)
     double card_w = g_npop.rows_w;
     double gap = 8.0;
     double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
-    double y0 = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP;
+    double y0 = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP + NOTIF_GAMING_H + NOTIF_NL_GAP;
     for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
         double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
         if (in_rect(px, py, bx, y0, btn_w, NOTIF_ACTION_H))
@@ -10836,6 +10927,7 @@ notifpop_hover_refresh(int on_bar)
     int old_action = g_npop.hover_action;
     int old_night = g_npop.hover_night;
     int old_night_toggle = g_npop.hover_night_toggle;
+    int old_gaming = g_npop.hover_gaming;
     int old_radio = g_npop.hover_radio;
     /* A sheet sliding closed takes no input: its drawn position is in
      * transit, so hit tests at rest coords would highlight the wrong rows
@@ -10855,6 +10947,8 @@ notifpop_hover_refresh(int on_bar)
             ? notifpop_night_area_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_night_toggle = on_bar
             ? notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y) : 0;
+        g_npop.hover_gaming = on_bar
+            ? notifpop_gaming_hit_test(g_pointer.x, g_pointer.y) : 0;
         g_npop.hover_radio = on_bar
             ? notifpop_radio_hit_test(g_pointer.x, g_pointer.y) : -1;
     } else {
@@ -10866,6 +10960,7 @@ notifpop_hover_refresh(int on_bar)
            old_action != g_npop.hover_action ||
            old_night != g_npop.hover_night ||
            old_night_toggle != g_npop.hover_night_toggle ||
+           old_gaming != g_npop.hover_gaming ||
            old_radio != g_npop.hover_radio;
 }
 
@@ -16816,6 +16911,48 @@ draw_osk_icon(cairo_t *cr, double x, double y, double sz, int active)
     cairo_stroke(cr);
 }
 
+static void
+gaming_mode_draw(cairo_t *cr)
+{
+    double box_x = g_gaming.box_x;
+    double box_y = g_gaming.box_y;
+    double box_w = g_gaming.box_w;
+    double box_h = g_gaming.box_h;
+    int hover = g_npop.hover_gaming;
+    int on = g_gaming.on;
+
+    if (hover) {
+        draw_hover_row(cr, box_x, box_y, box_w, box_h,
+                       WS_WP_BTN_R, MENU_HOVER_A);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.20);
+    } else {
+        cairo_new_path(cr);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.04);
+        rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
+        cairo_fill(cr);
+        cairo_set_source_rgba(cr, COLOR(FG_HEX), 0.10);
+    }
+    cairo_set_line_width(cr, 1.0);
+    cairo_new_path(cr);
+    rounded_rect(cr, box_x, box_y, box_w, box_h, WS_WP_BTN_R);
+    cairo_stroke(cr);
+
+    double label_x = box_x + 10;
+    double label_w = g_gaming.toggle_x - 8 - label_x;
+    sys_draw_text(cr, label_x, box_y + 6, label_w, 18,
+                  "Gaming mode (low latency)", SYS_FONT_SMALL,
+                  COLOR(FG_HEX), on ? 0.95 : 0.80,
+                  PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+    sys_draw_text(cr, label_x, box_y + 26, label_w, 16,
+                  "Off for normal PC use (smoother browsing)", SYS_FONT_SMALL,
+                  0.95, 0.70, 0.40, 0.95,
+                  PANGO_ELLIPSIZE_END, PANGO_ALIGN_LEFT);
+
+    draw_toggle(cr, g_gaming.toggle_x, g_gaming.toggle_y,
+                BLUE_TOGGLE_W, BLUE_TOGGLE_H, on,
+                g_theme.accent, hover);
+}
+
 /* Night light control drawn at the top of the notification quick-actions card.
  * g_nl carries the layout so the same box geometry drives drawing and hit
  * testing; the hover flags live on the notification popup. */
@@ -17810,10 +17947,11 @@ flyout_draw_notifications(cairo_t *cr, PangoLayout *pl)
 
             /* Night light control fills the top of the card. */
             night_light_draw(cr);
+            gaming_mode_draw(cr);
 
             double gap = 8.0;
             double btn_w = (card_w - 2 * NOTIF_BOX_PAD - gap * 2) / 3.0;
-            double by = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP;
+            double by = card_y + NOTIF_BOX_PAD + BLUE_BOX_H + NOTIF_NL_GAP + NOTIF_GAMING_H + NOTIF_NL_GAP;
             for (int i = 0; i < NOTIF_ACTIONS_COUNT; i++) {
                 double bx = card_x + NOTIF_BOX_PAD + i * (btn_w + gap);
                 int hover = (g_npop.hover_action == i);
@@ -21869,6 +22007,12 @@ pointer_press_notifications(uint32_t button, uint32_t time)
     if (popup_coords_safe(time) && g_npop.open && !g_npop.closing &&
         on_flyout_surface()) {
         if (button == BTN_LEFT) {
+            if (notifpop_gaming_hit_test(g_pointer.x, g_pointer.y)) {
+                g_gaming.on = !g_gaming.on;
+                gaming_mode_apply();
+                render_request();
+                return 1;
+            }
             if (notifpop_night_toggle_hit_test(g_pointer.x, g_pointer.y)) {
                 blue_toggle();
                 render_request();
@@ -24698,6 +24842,7 @@ main(int argc, char *argv[])
     wlp_load_wallpaper();
     rainbow_load_system();
     blue_load();
+    gaming_mode_load();
     poll_init();
     ctl_init();
     {
